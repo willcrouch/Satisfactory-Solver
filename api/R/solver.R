@@ -7,6 +7,7 @@ library(slam)
 
 WASTE_ITEMS <- c("Uranium Waste", "Plutonium Waste")
 FREE_INPUT  <- "Water"   # not counted as an input, and only capped when a cap is given
+NODES       <- c("impure", "normal", "pure")
 ACTIVE_TOL  <- 1e-4   # anything smaller is solver noise
 TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 
@@ -14,8 +15,9 @@ TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 # maximize:  named list, weight of each item to make as much of as possible
 # minimize:  "power" (MW used) or "inputs" (raw resources per minute, water aside);
 #            applies when nothing is maximized
-# resources: named list, per-minute cap for each raw resource (left out = 0, except
-#            Water, which is then not capped), or NULL for no caps at all
+# resources: named list, nodes you can use as c(impure, normal, pure) for each raw
+#            resource (left out = none) and a number of extractors for Water (left out =
+#            no limit), or NULL for no limits at all, which counts on normal nodes
 # locked_recipes: ids of recipes not unlocked yet
 solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
                           maximize = list(), minimize = c("power", "inputs"),
@@ -52,19 +54,16 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
     nrow = n_y, ncol = n_vars
   )
 
-  # --- Raw resource caps: extraction only, so Converter-made ore is not capped ---
+  # --- Extraction: one machine per node, so the nodes given cap the machines ---
   ext    <- rec_io[rec_io$recipe_id %in% recs$recipe_id[recs$is_extraction], ]
   inputs <- ext[ext$item != FREE_INPUT, ]
-  limits <- if (is.null(resources[[FREE_INPUT]])) inputs else ext
-  capped <- if (is.null(resources)) character(0) else unique(limits$item)
-  caps   <- vapply(capped, function(m) as.numeric(resources[[m]] %||% 0), numeric(1))
-  in_cap <- limits[limits$item %in% capped, ]
-  A_res  <- simple_triplet_matrix(
-    i = match(in_cap$item, capped),
-    j = idx_x[match(in_cap$recipe_id, recs$recipe_id)],
-    v = in_cap$rate_per_min,
-    nrow = length(capped), ncol = n_vars
-  )
+  node   <- recs$node[match(ext$recipe_id, recs$recipe_id)]
+  nodes  <- vapply(seq_len(nrow(ext)), function(k) {
+    given <- unlist(resources[[ext$item[k]]])
+    if (is.na(node[k])) return(given %||% Inf)
+    if (is.null(resources)) return(if (node[k] == "normal") Inf else 0)
+    if (is.null(given)) 0 else given[match(node[k], NODES)]
+  }, numeric(1))
 
   # --- Targets: net output >= share * amount ---
   amounts <- unlist(targets) %||% numeric(0)
@@ -99,6 +98,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
 
   # --- Nuclear waste may not pile up unless storage is allowed ---
   ub <- rep(Inf, n_vars)
+  ub[idx_x[match(ext$recipe_id, recs$recipe_id)]] <- nodes
   if (!allow_waste_storage) ub[idx_y[items %in% WASTE_ITEMS]] <- 0
 
   solve_for <- function(objective, min_share) {
@@ -108,9 +108,9 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
     ROI_solve(OP(
       objective   = L_objective(objective),
       constraints = L_constraint(
-        L   = rbind(A_mass, A_res, A_tgt, A_pwr),
-        dir = c(rep("==", n_y), rep("<=", length(capped)), rep(">=", n_t), ">="),
-        rhs = c(rep(0, n_y), unname(caps), rep(0, n_t), -base_power)
+        L   = rbind(A_mass, A_tgt, A_pwr),
+        dir = c(rep("==", n_y), rep(">=", n_t), ">="),
+        rhs = c(rep(0, n_y), rep(0, n_t), -base_power)
       ),
       bounds  = V_bound(li = seq_len(n_vars), ui = seq_len(n_vars), lb = lb, ub = ub),
       maximum = TRUE
@@ -141,6 +141,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   gens$machines <- v[idx_g]
   used      <- data.frame(item = ext$item,
                           rate_per_min = ext$rate_per_min * recs$machines[match(ext$recipe_id, recs$recipe_id)])
+  used      <- aggregate(rate_per_min ~ item, used, sum)   # impure, normal and pure together
   used      <- used[used$rate_per_min > ACTIVE_TOL, ]
   consumed  <- sum(recs$machines * recs$power_mw)
   generated <- sum(gens$machines * gens$power_mw)

@@ -42,6 +42,22 @@ read_amounts <- function(body, field, allowed) {
   x
 }
 
+# {"Iron Ore": [impure, normal, pure], "Water": extractors}
+read_nodes <- function(body) {
+  x <- body[["resources"]]
+  if (is.null(x) || length(x) == 0) return(list())
+  if (!is.list(x) || is.null(names(x)) || anyDuplicated(names(x)) || !all(names(x) %in% GAME_DATA$raw_resources))
+    stop("resources must be an object of raw resource names, each once", call. = FALSE)
+  for (name in names(x)) {
+    need <- if (name == FREE_INPUT) 1 else 3
+    ok <- length(x[[name]]) == need &&
+      all(vapply(x[[name]], function(v) is.numeric(v) && length(v) == 1 && is.finite(v) && v >= 0 && v <= 10000, logical(1)))
+    if (!ok) stop(sprintf("resources: %s must be %s from 0 to 10000", name,
+                          if (need == 1) "a number of extractors" else "[impure, normal, pure] nodes"), call. = FALSE)
+  }
+  x
+}
+
 read_solve_request <- function(text) {
   body <- tryCatch(jsonlite::fromJSON(text, simplifyVector = FALSE), error = function(e) NULL)
   if (!is.list(body) || is.null(names(body))) stop("The request body must be a JSON object", call. = FALSE)
@@ -67,9 +83,9 @@ read_solve_request <- function(text) {
     stop('minimize must be "power" or "inputs"', call. = FALSE)
   }
 
-  resources <- read_amounts(body, "resources", GAME_DATA$raw_resources)
+  resources <- read_nodes(body)
   if (length(resources) == 0) {
-    if (length(maximize) > 0) stop("Maximizing needs at least one resource amount", call. = FALSE)
+    if (length(maximize) > 0) stop("Maximizing needs at least one resource node", call. = FALSE)
     resources <- NULL   # targets only: no caps, the answer is what they need
   }
 

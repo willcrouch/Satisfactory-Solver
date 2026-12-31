@@ -5,6 +5,7 @@ const SatisfactorySolver = (() => {
   const WASTE_ITEMS = ["Uranium Waste", "Plutonium Waste"];
   const FREE_INPUT = "Water";   // not counted as an input, and only capped when a cap is given
   const CANNOT_MAKE = { status: "infeasible", share_possible: 0, message: "None of this can be made with these resources, power and recipes" };
+  const NODES = ["impure", "normal", "pure"];
   const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
   const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
   const MAX = 1e6;
@@ -30,19 +31,20 @@ const SatisfactorySolver = (() => {
       if (!known) throw new Error(`Unknown item: ${name}.`);
       if (known.tier > r.tier) throw new Error(`${name} needs Tier ${known.tier}.`);
     }
-    for (const [name, value] of Object.entries(r.resources ?? {})) range(value, name, MAX);
+    for (const [name, nodes] of Object.entries(r.resources ?? {})) for (const n of [nodes].flat()) range(n, name, 10000);
     range(r.power_slack * 100, "Headroom", 1000);
     range(r.base_power, "Already on the grid", MAX);
     if (r.base_power === 0 && r.tier < Math.min(...data.generators.map((g) => g.tier_unlocked)))
       throw new Error(`Tier ${r.tier} has no automated generators, so enter the power you already have on the grid.`);
     if (Object.keys(r.maximize).length > 0 && !r.resources)
-      throw new Error("Making as much as possible needs at least one raw resource amount.");
+      throw new Error("Making as much as possible needs at least one node.");
   }
 
   // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs",
-  //          resources {raw: per minute} or null for no caps (left out = 0, except Water,
-  //          which is then not capped), power_slack, base_power, allow_waste_storage,
-  //          use_peak_power, locked_recipes [ids not unlocked yet]
+  //          resources {raw: [impure, normal, pure] nodes} (left out = none, except Water: a
+  //          number of extractors, left out = no limit) or null for no limits, which counts
+  //          on normal nodes, power_slack, base_power, allow_waste_storage, use_peak_power,
+  //          locked_recipes [ids not unlocked yet]
   function solve(highs, data, request) {
     check(data, request);
     const { tier, targets, maximize, minimize, resources, power_slack: slack, base_power: base } = request;
@@ -68,8 +70,6 @@ const SatisfactorySolver = (() => {
     // Mass balance per item: made - used - net output = 0
     const rows = items.map((item, k) =>
       `m${k}: ${terms([...io.filter((l) => l.item === item).map((l) => [l.rate, l.of.v]), [-1, y.get(item)]])} = 0`);
-    // Raw resource caps: extraction only, so Converter-made ore is not capped
-    if (resources) (FREE_INPUT in resources ? extraction : inputs).forEach((l, k) => rows.push(`c${k}: ${terms([[l.rate, l.of.v]])} <= ${resources[l.item] ?? 0}`));
     // Targets: net output >= share * amount
     Object.entries(targets).forEach(([item, amount], k) => rows.push(`t${k}: ${terms([[1, y.get(item)], [-amount, "share"]])} >= 0`));
     // Power: generated + base >= (1 + slack) * consumed
@@ -85,8 +85,17 @@ const SatisfactorySolver = (() => {
       for (const r of recs) cost.set(r.v, -r.mw);
     }
 
+    // Extraction: one machine per node, so the nodes given cap the machines
+    const limits = extraction.map((l) => {
+      const { node, v } = l.of;
+      const given = resources?.[l.item];
+      if (!node) return given === undefined ? null : `${v} <= ${given}`;
+      if (!resources) return node === "normal" ? null : `${v} = 0`;
+      return `${v} <= ${given?.[NODES.indexOf(node)] ?? 0}`;
+    }).filter(Boolean);
+
     const run = (objective, share) => highs.solve([
-      "Maximize", ` goal: ${objective}`, "Subject To", ...rows.map((r) => " " + r), "Bounds", ` ${share}`,
+      "Maximize", ` goal: ${objective}`, "Subject To", ...rows.map((r) => " " + r), "Bounds", ` ${share}`, ...limits.map((l) => " " + l),
       ...(request.allow_waste_storage ? [] : WASTE_ITEMS.filter((w) => y.has(w)).map((w) => ` ${y.get(w)} = 0`)),
       "End",
     ].join("\n"), { output_flag: false, time_limit: 20 });
@@ -125,7 +134,9 @@ const SatisfactorySolver = (() => {
         consumed_mw: round(consumed, 2), slack_pct: 100 * slack, required_with_slack: round(consumed * (1 + slack), 2),
         generated_mw: round(generated, 2), base_power_mw: base, headroom_mw: round(generated + base - consumed, 2),
       },
-      inputs: extraction.map((l) => ({ item: l.item, rate_per_min: round(l.rate * l.of.count, 4) })).filter((i) => i.rate_per_min > ACTIVE_TOL),
+      inputs: [...new Set(extraction.map((l) => l.item))].map((item) => ({   // impure, normal and pure together
+        item, rate_per_min: round(sum(extraction.filter((l) => l.item === item).map((l) => l.rate * l.of.count)), 4),
+      })).filter((i) => i.rate_per_min > ACTIVE_TOL),
       outputs: outputs.map((o) => ({ ...o, rate_per_min: round(o.rate_per_min, 4) })),
       machines: activeRecs.map((r) => ({
         recipe_id: r.recipe_id, name: r.name, building: r.building, is_alternate: r.is_alternate,
@@ -179,7 +190,7 @@ const SatisfactorySolver = (() => {
     return { nodes, edges: edges.map((e) => ({ ...e, rate: round(e.rate, 4) })), mermaid };
   }
 
-  return { solve, FREE_INPUT };
+  return { solve, FREE_INPUT, NODES };
 })();
 
 if (typeof module !== "undefined") module.exports = SatisfactorySolver;   // for the Node test

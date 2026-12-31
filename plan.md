@@ -4,7 +4,7 @@
 Build a decoupled web application for planning optimal Satisfactory 1.0+ production chains using Linear Programming (LP):
 
 1. **Tier Selection:** Filter all unlocked buildings, recipes, and generators by selected Milestone Tier (`0–9`).
-2. **Resource Constraints:** Allow configurable per-minute caps for 12 raw resources, or no caps when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
+2. **Resource Constraints:** Allow a limit on impure, normal and pure nodes for each raw resource, or no limits when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
    * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
 3. **Alternate Recipes:** All alternate recipes count as available once their building and input items are reachable at or below the selected tier, except the ones the user unticks.
 4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
@@ -55,11 +55,16 @@ Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `ap
    * `power_mw = mVariablePowerConsumptionConstant + 0.5 * mVariablePowerConsumptionFactor` (average)
    * `power_mw_peak = mVariablePowerConsumptionConstant + mVariablePowerConsumptionFactor` (peak)
    * Note: Coffee Stain's JSON key for cycle time is spelled `mManufactoringDuration` (with an `o`).
-5. **Raw Resource Extraction Table (13 Resources):** Append synthetic extraction recipes (`is_extraction = TRUE`, zero inputs) so extractor power is automatically budgeted:
-   * Miners (120/min @ 15 MW baseline): Iron Ore (T0), Copper Ore (T0), Limestone (T0), Caterium Ore (T1), Raw Quartz (T1), SAM (T1), Coal (T3), Sulfur (T3), Bauxite (T7), Uranium (T8).
-   * Water Extractor: 120/min @ 20 MW (T3).
-   * Oil Extractor: 120/min @ 40 MW (T5).
-   * Resource Well Pressurizer (Nitrogen Gas): 120/min @ 150 MW (T8).
+5. **Raw Resource Extraction Table (13 Resources):** Append synthetic extraction recipes (`is_extraction = TRUE`, zero inputs), one per kind of node, so that one machine is one node and extractor power is automatically budgeted. Ore, oil and nitrogen run at 250% clock speed, where a machine draws `2.5^1.321929` times its normal power:
+
+   | Extractor | Impure / normal / pure per min | MW each |
+   |---|---|---|
+   | Miner Mk.3 (counted on at every tier) | 300 / 600 / 1200 | 151.1 |
+   | Oil Extractor | 150 / 300 / 600 | 134.3 |
+   | Resource Well Extractor (Nitrogen Gas) | 75 / 150 / 300 | the pressurizer's power, spread at 150 MW per 120/min |
+   | Water Extractor (100%) | 120 | 20 |
+
+   * Resources unlock at: Iron Ore, Copper Ore, Limestone (T0), Caterium Ore, Raw Quartz, SAM (T1), Coal, Sulfur, Water (T3), Crude Oil (T5), Bauxite (T7), Uranium, Nitrogen Gas (T8).
 6. **Generator Profiles (Satisfactory 1.0+ Rates):**
    * **Coal Generator (75 MW, 45/m Water):** Coal (15/m, T3), Compacted Coal (50/7/m, T3), Petroleum Coke (25/m, T5).
    * **Fuel Generator (250 MW):** Fuel (20/m, T5), Turbofuel (7.5/m, T5), Rocket Fuel (25/6/m, T8), Ionized Fuel (3/m, T9).
@@ -102,9 +107,9 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
 * **Constraints:**
   1. **Mass Balance (per item $i$):**
      $$\sum_r \text{IO}_{i,r} x_r + \sum_p \text{GenIO}_{i,p} g_p - y_i = 0$$
-  2. **Raw Resource Caps (per raw resource $m$):**
-     $$\sum_{r \in \text{Extract}(m)} \text{IO}_{m,r} x_r \le \text{Available}_m$$
-     *(Default omitted raw resources to `0` so the LP cannot invent unbounded ore. Water has no cap unless one is given. With set amounts and no resources given at all, nothing is capped and the answer is what the factory needs.)*
+  2. **Nodes (per raw resource $m$ and kind of node $k$):**
+     $$x_{m,k} \le \text{Nodes}_{m,k}$$
+     *(A resource left out has no nodes, so the LP cannot invent unbounded ore. Water is a number of extractors, with no limit unless one is given. With set amounts and no resources given at all, nothing is limited, normal nodes are counted on, and the answer is what the factory needs.)*
   3. **Electricity Balance with Slack ($\alpha$):**
      $$\sum_p \text{MW}_p g_p - (1 + \alpha) \sum_r \text{MW}_r x_r \ge -\text{BasePower}$$
   4. **Radioactive Waste Protection:**
@@ -135,7 +140,7 @@ The API has no login, so it treats every caller as a stranger: requests over 20 
 ### Endpoints
 
 #### `GET /health`
-Returns `{ "status": "ok", "recipes_loaded": 269 }`.
+Returns `{ "status": "ok", "recipes_loaded": 293 }`.
 
 #### `GET /metadata`
 Returns raw resource names and producible items with minimum unlock tier so the frontend dynamically filters dropdowns when the Tier changes:
@@ -143,7 +148,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 {
   "raw_resources": ["Iron Ore", "Copper Ore", "..."],
   "items": [{ "item": "Iron Ingot", "tier": 0 }, { "item": "Heavy Modular Frame", "tier": 5 }],
-  "recipe_count": 269,
+  "recipe_count": 293,
   "alt_count": 109
 }
 ```
@@ -154,11 +159,12 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 {
   "tier": 6,
   "resources": {
-    "Iron Ore": 1200,
-    "Copper Ore": 300,
-    "Limestone": 600,
-    "Coal": 600,
-    "Crude Oil": 300
+    "Iron Ore": [0, 2, 0],
+    "Copper Ore": [1, 0, 0],
+    "Limestone": [0, 1, 0],
+    "Coal": [0, 1, 0],
+    "Crude Oil": [0, 1, 0],
+    "Water": 15
   },
   "targets": {
     "Heavy Modular Frame": 20
@@ -171,7 +177,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 }
 ```
 
-`targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+`resources` are nodes: `[impure, normal, pure]`, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
 
 **Response Payload (`@serializer unboxedJSON`):**
 ```json
@@ -223,7 +229,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).
    * When nothing is maximized: use the least electricity, or the least raw inputs.
 4. **Available Resources Panel:**
-   * Per node, impure / normal / pure, at 250% clock speed: ore 300 / 600 / 1200 (Miner Mk.3), Crude Oil 150 / 300 / 600, Nitrogen Gas 75 / 150 / 300. Water is a number of Water Extractors x 120; blank means no limit.
+   * Each row shows its total per minute from the extraction table above. Water is a number of Water Extractors; blank means no limit.
    * A "limit what I can use" switch, then one row per resource with the number of impure, normal and pure nodes, plus
 5. **Results Dashboard:**
    * **Power KPI Cards:** Consumed MW, Required MW (with slack), Generated MW (incl. base), Net Headroom MW.
@@ -235,11 +241,11 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 ## 7. Phase 5 — Verification & Deployment Checklist
 
 ### Backend Smoke Tests
-1. Run `Rscript api/data/build_game_data.R` and verify 269 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
+1. Run `Rscript api/data/build_game_data.R` and verify 293 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
 2. Start `plumber.R` and verify:
    * `GET /health` returns `status: "ok"`.
    * `GET /metadata` returns 13 raw resources and tier-sorted items.
-   * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (15.78/min through `Stitched Iron Plate (Alt)`, better than 12.14/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
+   * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (14.55/min through `Stitched Iron Plate (Alt)`, better than 11.19/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
    * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
    * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms `Uranium Waste` net output equals `0`.
    * Tests A–C and the goals run with `Rscript api/tests/smoke_tests.R`.

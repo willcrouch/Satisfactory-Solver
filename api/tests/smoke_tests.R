@@ -22,12 +22,16 @@ check_books <- function(r, resources, slack = 0.05) {
   out[is.na(out)] <- 0
   check("every item balances: made - used = net output", max(abs(net - out)) < 0.1)
 
-  ext  <- m[m$recipe_id %in% gd$recipes$recipe_id[gd$recipes$is_extraction], ]
-  used <- ext$rate_per_min * ext$machines
+  # One machine per node: never more extractors of a kind than nodes of that kind
+  e <- merge(r$machines, gd$recipes[gd$recipes$is_extraction, c("recipe_id", "node")])
+  e <- merge(e, gd$recipe_io)
   if (!is.null(resources)) {
-    caps <- vapply(ext$item, function(i) as.numeric(resources[[i]] %||% 0), numeric(1))
-    caps[ext$item == "Water"] <- Inf
-    check("extraction stays within the resource caps", all(used <= caps + 0.1))
+    have <- mapply(function(item, node) {
+      if (is.na(node)) resources[[item]] %||% Inf else (resources[[item]] %||% c(0, 0, 0))[match(node, NODES)]
+    }, e$item, e$node)
+    check("no more extractors than nodes", all(e$machines <= have + 1e-3))
+  } else {
+    check("without limits it counts on normal nodes", all(is.na(e$node) | e$node == "normal"))
   }
 
   p <- r$power
@@ -45,13 +49,14 @@ show <- function(r) {
 }
 
 cat("Test A: Tier 3 Cast Screw + Coal\n")
-res <- list("Iron Ore" = 120, "Coal" = 30)
+nodes <- function(per_min, rate = 600) c(0, per_min / rate, 0)   # as normal nodes
+res <- list("Iron Ore" = nodes(120), "Coal" = nodes(30))
 a <- solve_factory(gd, 3, res, maximize = list("Reinforced Iron Plate" = 1))
 show(a)
 check_books(a, res)
 check("makes Reinforced Iron Plate", made(a, "Reinforced Iron Plate") > 0)
 # The plan expected Cast Screws here, but Stitched Iron Plate with Iron Wire makes
-# more from the same ore (15.78/m against 12.14/m), so the check compares the two
+# more from the same ore (14.55/m against 11.19/m), so the check compares the two
 io        <- gd$recipe_io
 plate_ids <- io$recipe_id[io$item == "Reinforced Iron Plate" & io$rate_per_min > 0]
 screw_ids <- io$recipe_id[io$item == "Screws" & io$rate_per_min > 0]
@@ -67,8 +72,8 @@ check("runs its own Coal Generators and Water Extractors",
       "gen_coal" %in% a$generators$gen_id && "ext_water" %in% a$machines$recipe_id)
 
 cat("\nTest B: Tier 6 Heavy Modular Frame + Oil\n")
-res <- list("Iron Ore" = 1200, "Copper Ore" = 300, "Limestone" = 600, "Coal" = 600,
-            "Crude Oil" = 300)
+res <- list("Iron Ore" = nodes(1200), "Copper Ore" = nodes(300), "Limestone" = nodes(600),
+            "Coal" = nodes(600), "Crude Oil" = nodes(300, 300))
 b <- solve_factory(gd, 6, res, maximize = list("Heavy Modular Frame" = 1))
 res_b <- res
 show(b)
@@ -77,9 +82,10 @@ check("makes Heavy Modular Frame", made(b, "Heavy Modular Frame") > 0)
 check("fuel generators run", any(grepl("^Fuel Generator", b$generators$name)))
 
 cat("\nTest C: Tier 8 nuclear waste guard\n")
-res <- setNames(as.list(rep(5000, 12)), setdiff(gd$raw_resources, "Water"))
-res[["Uranium"]] <- 200
-res[c("Coal", "Crude Oil")] <- 0   # nothing else to burn, so the power has to be nuclear
+res <- setNames(rep(list(c(0, 8, 0)), 12), setdiff(gd$raw_resources, "Water"))
+res[["Nitrogen Gas"]] <- c(0, 0, 16)
+res[["Uranium"]] <- nodes(200)
+res[c("Coal", "Crude Oil")] <- NULL   # nothing else to burn, so the power has to be nuclear
 c1 <- solve_factory(gd, 8, res, maximize = list("Computer" = 1, "Iron Plate" = 0.01))
 show(c1)
 check_books(c1, res)
@@ -115,6 +121,16 @@ show(m)
 check_books(m, res_b)
 check("holds the 10 frames", made(m, "Heavy Modular Frame") >= 10 - 0.01)
 check("makes Motors as well", made(m, "Motor") > 1)
+
+cat("\nNodes: 2 impure and 6 normal iron nodes are at most 8 miners\n")
+res <- list("Iron Ore" = c(2, 6, 0), "Coal" = c(0, 0, 2), "Limestone" = c(0, 2, 0))
+w <- solve_factory(gd, 4, res, maximize = list("Modular Frame" = 1))
+show(w)
+check_books(w, res)
+miners <- w$machines[grepl("Iron Ore", w$machines$name), ]
+for (k in seq_len(nrow(miners))) cat(sprintf("  %s: %.2f, %.1f MW\n", miners$name[k], miners$machines[k], miners$mw_used[k]))
+check("all 8 iron nodes are used, one miner each", abs(sum(miners$machines) - 8) < 1e-3)
+check("they give 4,200 a minute", abs(w$inputs$rate_per_min[w$inputs$item == "Iron Ore"] - 4200) < 0.1)
 
 cat("\nTiers: only what is unlocked gets used\n")
 t4 <- solve_factory(gd, 4, targets = list("Motor" = 10))

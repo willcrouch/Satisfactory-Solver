@@ -204,30 +204,53 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
   recipe_io_df <- bind_rows(io_rows)
 
   # --- 6. Add All 13 Raw Resource Extractors ---
-  # Baseline: Normal-node Mk.2 Miner (120/min @ 15 MW), Water Extractor (120/min @ 20 MW),
-  # Oil Extractor (120/min @ 40 MW), Resource Well Pressurizer (120/min @ 150 MW for N2)
-  ext_spec <- tribble(
-    ~recipe_id,        ~name,                        ~building,             ~tier_unlocked, ~power_mw, ~item,          ~rate_per_min,
-    "ext_iron",        "Miner (Iron Ore)",           "Miner",               0,              15,        "Iron Ore",     120,
-    "ext_copper",      "Miner (Copper Ore)",         "Miner",               0,              15,        "Copper Ore",   120,
-    "ext_limestone",   "Miner (Limestone)",          "Miner",               0,              15,        "Limestone",    120,
-    "ext_coal",        "Miner (Coal)",               "Miner",               3,              15,        "Coal",         120,
-    "ext_caterium",    "Miner (Caterium Ore)",       "Miner",               1,              15,        "Caterium Ore", 120,
-    "ext_quartz",      "Miner (Raw Quartz)",         "Miner",               1,              15,        "Raw Quartz",   120,
-    "ext_sulfur",      "Miner (Sulfur)",             "Miner",               3,              15,        "Sulfur",       120,
-    "ext_bauxite",     "Miner (Bauxite)",            "Miner",               7,              15,        "Bauxite",      120,
-    "ext_uranium",     "Miner (Uranium)",            "Miner",               8,              15,        "Uranium",      120,
-    "ext_sam",         "Miner (SAM)",                "Miner",               1,              15,        "SAM",          120,
-    "ext_water",       "Water Extractor",            "Water Extractor",     3,              20,        "Water",        120,
-    "ext_oil",         "Oil Extractor (Crude Oil)",  "Oil Extractor",       5,              40,        "Crude Oil",    120,
-    "ext_nitrogen",    "Well Pressurizer (N2 Gas)",  "Well Pressurizer",    8,              150,       "Nitrogen Gas", 120
+  # One recipe per kind of node, so the machine count is the number of nodes used.
+  # Every tier counts on Miner Mk.3. Ore, oil and nitrogen run at 250% clock speed, where a machine draws
+  # 2.5^1.321929 times its normal power (Miner Mk.3 45 MW, Oil Extractor 40 MW).
+  # Well extractors draw nothing themselves: the pressurizer's power is spread
+  # over the gas at 150 MW per 120/min. Water Extractors run at 100%.
+  at_250 <- 2.5^1.321929
+  extractors <- tribble(
+    ~building,         ~node,         ~rate_per_min, ~power_mw,
+    "Miner Mk.3",           "impure",      300,           45 * at_250,
+    "Miner Mk.3",           "normal",      600,           45 * at_250,
+    "Miner Mk.3",           "pure",        1200,          45 * at_250,
+    "Oil Extractor",   "impure",      150,           40 * at_250,
+    "Oil Extractor",   "normal",      300,           40 * at_250,
+    "Oil Extractor",   "pure",        600,           40 * at_250,
+    "Well Extractor",  "impure",      75,            75 * 150 / 120,
+    "Well Extractor",  "normal",      150,           150 * 150 / 120,
+    "Well Extractor",  "pure",        300,           300 * 150 / 120,
+    "Water Extractor", NA_character_, 120,           20
   )
+  raw_spec <- tribble(
+    ~id,             ~item,          ~building,         ~tier_unlocked,
+    "ext_iron",      "Iron Ore",     "Miner Mk.3",           0,
+    "ext_copper",    "Copper Ore",   "Miner Mk.3",           0,
+    "ext_limestone", "Limestone",    "Miner Mk.3",           0,
+    "ext_coal",      "Coal",         "Miner Mk.3",           3,
+    "ext_caterium",  "Caterium Ore", "Miner Mk.3",           1,
+    "ext_quartz",    "Raw Quartz",   "Miner Mk.3",           1,
+    "ext_sulfur",    "Sulfur",       "Miner Mk.3",           3,
+    "ext_bauxite",   "Bauxite",      "Miner Mk.3",           7,
+    "ext_uranium",   "Uranium",      "Miner Mk.3",           8,
+    "ext_sam",       "SAM",          "Miner Mk.3",           1,
+    "ext_water",     "Water",        "Water Extractor", 3,
+    "ext_oil",       "Crude Oil",    "Oil Extractor",   5,
+    "ext_nitrogen",  "Nitrogen Gas", "Well Extractor",  8
+  )
+  ext_spec <- raw_spec %>%
+    left_join(extractors, by = "building", relationship = "many-to-many") %>%
+    mutate(
+      recipe_id = ifelse(is.na(node), id, paste(id, node, sep = "_")),
+      name      = ifelse(is.na(node), item, sprintf("%s, %s node", item, node))
+    )
 
   ext_recipes <- ext_spec %>%
     transmute(
       recipe_id, name, building, tier_unlocked,
       is_alternate = FALSE, is_extraction = TRUE,
-      power_mw, power_mw_peak = power_mw
+      power_mw, power_mw_peak = power_mw, node
     )
   ext_io <- ext_spec %>% select(recipe_id, item, rate_per_min)
 
@@ -334,7 +357,7 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
       tier = unname(item_tier[item_tier <= 9]),
       stringsAsFactors = FALSE
     ) %>% arrange(tier, item),
-    raw_resources = ext_spec$item
+    raw_resources = raw_spec$item
   )
 
   saveRDS(game_data, out_rds)

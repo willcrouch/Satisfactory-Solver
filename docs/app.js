@@ -1,11 +1,6 @@
 "use strict";
 
 const STORE = "satisfactory-solver";
-// Per minute from one impure, normal and pure node, all at 250% clock speed:
-// Miner Mk.3, Oil Extractor and Resource Well Extractor
-const ORE_RATES = [300, 600, 1200];
-const OTHER_RATES = { "Crude Oil": [150, 300, 600], "Nitrogen Gas": [75, 150, 300] };
-const WATER_RATE = 120;   // one Water Extractor
 const PURITY = ["Impure", "Normal", "Pure"];
 const PRESETS = {         // nodes: [impure, normal, pure]
   "Starter T3": { "Iron Ore": [1, 0, 0], "Copper Ore": [1, 0, 0], "Limestone": [1, 0, 0], "Coal": [1, 0, 0] },
@@ -81,10 +76,13 @@ function say(text, bad = false) {
 
 // ---------------------------------------------------------------- controls
 const nodesOf = (name) => (Array.isArray(state.nodes[name]) ? state.nodes[name] : ["", "", ""]);
-const amountOf = (name) => {
-  const rates = OTHER_RATES[name] ?? ORE_RATES;
-  return nodesOf(name).reduce((total, count, k) => total + (Number(count) || 0) * rates[k], 0);
+// Per minute from one extractor, from the game data: [impure, normal, pure], or [rate] for water
+const ratesOf = (name) => {
+  const rate = (r) => data.recipe_io.find((l) => l.recipe_id === r.recipe_id).rate_per_min;
+  const made = new Set(data.recipe_io.filter((l) => l.item === name).map((l) => l.recipe_id));
+  return data.recipes.filter((r) => r.is_extraction && made.has(r.recipe_id)).map(rate);
 };
+const amountOf = (name) => ratesOf(name).reduce((total, rate, k) => total + rate * (Number(nodesOf(name)[k]) || 0), 0);
 const alternates = () => data.recipes.filter((r) => r.is_alternate && r.tier_unlocked <= state.tier)
   .map((r) => ({ id: r.recipe_id, name: r.name.replace(/ \(Alt\)$/, "") })).sort((a, b) => a.name.localeCompare(b.name));
 const itemsAtTier = () =>
@@ -113,7 +111,10 @@ function render() {
   $("resource-hint").textContent = max
     ? "Making as much as possible needs limits. Enter how many nodes you can use; blank means none."
     : state.limited ? "Enter how many nodes you can use; blank means none."
-      : "No limits: the answer tells you what you need.";
+      : "No limits: the answer tells you what you need, counting on normal nodes.";
+  const rates = (name) => ratesOf(name).map((r) => num(r, 0)).join(" / ");
+  $("rates-hint").textContent = `Per impure / normal / pure node, one extractor at 250% each: ore ${rates("Iron Ore")} (Miner Mk.3), ` +
+    `oil ${rates("Crude Oil")}, nitrogen ${rates("Nitrogen Gas")}. A Water Extractor gives ${rates("Water")}.`;
   $("resources").replaceChildren(
     el("span"), ...PURITY.map((p) => el("span", { className: "head", textContent: p })), el("span", { className: "head num", textContent: "Per min" }),
     ...capped.flatMap(nodeRow), ...waterRow());
@@ -140,7 +141,7 @@ function nodeRow(name) {
 function waterRow() {
   const name = SatisfactorySolver.FREE_INPUT;
   if (tierOf(name) > state.tier) return lockedRow(name);
-  const show = () => (state.water === "" ? "Any" : num(Number(state.water) * WATER_RATE, 0));
+  const show = () => (state.water === "" ? "Any" : num(Number(state.water) * ratesOf(name)[0], 0));
   const total = el("output", { className: "num", textContent: show() });
   const box = countBox("n-Water", "Water Extractors", state.water, (value) => { state.water = value; total.textContent = show(); });
   box.placeholder = "Extractors (blank: no limit)";
@@ -260,10 +261,10 @@ function buildRequest() {
   };
   if (state.limited || maximizing()) {
     request.resources = Object.fromEntries(capped
-      .filter((name) => tierOf(name) <= state.tier && amountOf(name) > 0).map((name) => [name, amountOf(name)]));
+      .filter((name) => tierOf(name) <= state.tier && amountOf(name) > 0).map((name) => [name, nodesOf(name).map((n) => Number(n) || 0)]));
     if (Object.keys(request.resources).length === 0) throw new Error("Enter at least one node you can use.");
     const water = SatisfactorySolver.FREE_INPUT;
-    if (state.water !== "" && tierOf(water) <= state.tier) request.resources[water] = Number(state.water) * WATER_RATE;
+    if (state.water !== "" && tierOf(water) <= state.tier) request.resources[water] = Number(state.water);
   }
   return request;
 }
