@@ -391,6 +391,9 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
     max(recipes_df$tier_unlocked[k], item_tier[ins])
   }, numeric(1))
 
+  # Electricity can be asked for like an item, from the first generator that burns something
+  item_tier["Electricity"] <- min(generators_df$tier_unlocked[is.na(generators_df$node)])
+
   recipes_df   <- recipes_df %>% filter(tier_unlocked <= 9)
   recipe_io_df <- recipe_io_df %>% filter(recipe_id %in% recipes_df$recipe_id)
 

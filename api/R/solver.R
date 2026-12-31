@@ -9,6 +9,7 @@ library(slam)
 WASTE_ITEMS <- c("Uranium Waste", "Non-Fissile Uranium", "Plutonium Pellet", "Encased Plutonium Cell",
                  "Plutonium Waste", "Ficsonium", "Ficsonium Fuel Rod")
 FREE_INPUT  <- "Water"   # not counted as an input, and only capped when a cap is given
+POWER       <- "Electricity"   # an output like any other, in MW: what the generators make less what the machines use
 NODES       <- c("impure", "normal", "pure", "impure well", "normal well", "pure well")   # oil has both
 ACTIVE_TOL  <- 1e-4   # anything smaller is solver noise
 TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
@@ -38,7 +39,7 @@ at_tier <- function(game_data, tier) {
   list(recipes = recs, recipe_io = io, carries = carries, line_of = line_of)
 }
 
-# targets:   named list, per-minute amount to make of each item
+# targets:   named list, per-minute amount to make of each item. Electricity counts as an item, in MW
 # maximize:  named list, weight of each item to make as much of as possible
 # minimize:  "power" (MW used) or "inputs" (raw resources per minute, water aside);
 #            applies when nothing is maximized
@@ -48,14 +49,11 @@ at_tier <- function(game_data, tier) {
 # locked_recipes: ids of recipes not unlocked yet
 # geysers:   c(impure, normal, pure) geysers with a Geothermal Generator. With
 #            use_peak_power they count at their lowest output instead of the average
-# max_power: TRUE for the most electricity left after the machines' own use, from the
-#            resources given; targets and maximize stay empty
 solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
                           maximize = list(), minimize = c("power", "inputs"),
                           power_slack = 0.05, base_power = 0,
                           allow_waste_storage = FALSE, use_peak_power = FALSE,
-                          locked_recipes = character(0), max_power = FALSE,
-                          geysers = c(0, 0, 0)) {
+                          locked_recipes = character(0), geysers = c(0, 0, 0)) {
   minimize <- match.arg(minimize)
 
   here <- at_tier(game_data, tier)
@@ -70,7 +68,8 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
 
   rec_io <- here$recipe_io[here$recipe_io$recipe_id %in% recs$recipe_id, ]
   gen_io <- game_data$generator_io[game_data$generator_io$gen_id %in% gens$gen_id, ]
-  items  <- sort(unique(c(rec_io$item, gen_io$item)))
+  power  <- POWER %in% c(names(targets), names(maximize))   # does electricity count as an output?
+  items  <- c(sort(unique(c(rec_io$item, gen_io$item))), if (power) POWER)
   if (!all(c(names(targets), names(maximize)) %in% items)) return(cannot_make())
 
   # --- Variables: x = machines per recipe, g = generators, y = net output per item,
@@ -84,10 +83,10 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
 
   # --- Mass balance per item: made - used - net output = 0 ---
   A_mass <- simple_triplet_matrix(
-    i = c(match(rec_io$item, items), match(gen_io$item, items), seq_len(n_y)),
+    i = c(match(rec_io$item, items), match(gen_io$item, items), if (power) rep(n_y, n_x + n_g), seq_len(n_y)),
     j = c(idx_x[match(rec_io$recipe_id, recs$recipe_id)],
-          idx_g[match(gen_io$gen_id, gens$gen_id)], idx_y),
-    v = c(rec_io$rate_per_min, gen_io$rate_per_min, rep(-1, n_y)),
+          idx_g[match(gen_io$gen_id, gens$gen_id)], if (power) c(idx_x, idx_g), idx_y),
+    v = c(rec_io$rate_per_min, gen_io$rate_per_min, if (power) c(-recs$power_mw, gens$power_mw), rep(-1, n_y)),
     nrow = n_y, ncol = n_vars
   )
 
@@ -125,10 +124,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   obj <- numeric(n_vars)
   obj[idx_x] <- -TIE_BREAKER * recs$power_mw
   obj[idx_g] <- -TIE_BREAKER * gens$power_mw
-  if (max_power) {
-    obj[idx_x] <- -recs$power_mw
-    obj[idx_g] <- gens$power_mw
-  } else if (length(weights) > 0) {
+  if (length(weights) > 0) {
     obj[idx_y[match(names(weights), items)]] <- unname(weights)
   } else if (minimize == "power") {
     obj[idx_x] <- -recs$power_mw
@@ -172,7 +168,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
       status = "infeasible",
       message = if (share > 0) {
         sprintf("Your resources and power only cover %.1f%% of the target: %s", 100 * share,
-                paste(sprintf("%s %.1f/min", names(amounts), amounts * share), collapse = ", "))
+                paste(sprintf("%s %.1f%s", names(amounts), amounts * share, ifelse(names(amounts) == POWER, " MW", "/min")), collapse = ", "))
       } else {
         cannot_make()$message
       },
@@ -196,10 +192,8 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   gens$mw <- gens$machines * gens$power_mw
   outs <- data.frame(item = items, rate_per_min = v[idx_y])
   outs <- outs[outs$rate_per_min > ACTIVE_TOL, ]
-  if (max_power) {
-    if (generated - consumed < 0.01)
-      return(cannot_make("These nodes cannot make more electricity than their own machines use"))
-  } else if (n_t == 0 && !any(outs$item %in% names(weights))) return(cannot_make())
+  if (n_t == 0 && !any(outs$item %in% names(weights)))
+    return(if (identical(names(weights), POWER)) cannot_make("These nodes cannot make more electricity than their own machines use") else cannot_make())
   outs <- outs[order(!outs$item %in% c(names(amounts), names(weights)), -outs$rate_per_min), ]  # asked-for items first
 
   graph <- build_process_graph(recs, gens, outs, rec_io, gen_io, here)
@@ -260,14 +254,17 @@ build_process_graph <- function(recs, gens, outs, rec_io, gen_io, here, pool_nod
     data.frame(
       id = sprintf("OUT_%s", safe_id(outs$item)),
       type = rep("output", nrow(outs)), name = outs$item,
-      label = sprintf("Output: %s<br/>%s/min", outs$item, num(outs$rate_per_min))
+      label = sprintf("Output: %s<br/>%s%s", outs$item, num(outs$rate_per_min), ifelse(outs$item == POWER, " MW", "/min"))
     )
   )
 
   # Signed flow of every item through every active node
   r <- rec_io[rec_io$recipe_id %in% recs$recipe_id, ]
   g <- gen_io[gen_io$gen_id %in% gens$gen_id, ]
+  sent <- if (POWER %in% outs$item) gens else gens[0, ]   # each generator's share of the electricity that goes out
   flows <- rbind(
+    data.frame(id = sprintf("G_%s", safe_id(sent$gen_id)), item = rep(POWER, nrow(sent)),
+               rate = sum(outs$rate_per_min[outs$item == POWER]) * sent$mw / sum(sent$mw)),
     data.frame(id = sprintf("R_%s", safe_id(r$recipe_id)), item = r$item,
                rate = r$rate_per_min * recs$machines[match(r$recipe_id, recs$recipe_id)]),
     data.frame(id = sprintf("G_%s", safe_id(g$gen_id)), item = g$item,
@@ -296,11 +293,11 @@ build_process_graph <- function(recs, gens, outs, rec_io, gen_io, here, pool_nod
     }
   }
   edges <- edges[edges$rate > ACTIVE_TOL, ]
-  edges$line  <- here$line_of(edges$item)
-  edges$lines <- pmax(1, ceiling(edges$rate / unname(here$carries[edges$line]) - 1e-3))
+  edges$line  <- ifelse(edges$item == POWER, NA, here$line_of(edges$item))
+  edges$lines <- ifelse(edges$item == POWER, 1, pmax(1, ceiling(edges$rate / unname(here$carries[edges$line]) - 1e-3)))
 
-  # The electricity path: generators, and everything whose output ends up in one
-  path <- nodes$id[nodes$type == "generator"]
+  # The electricity path: generators, what they give, and everything whose output ends up in one
+  path <- nodes$id[nodes$type == "generator" | (nodes$type == "output" & nodes$name == POWER)]
   repeat {
     more <- setdiff(edges$from[edges$to %in% path], path)
     if (length(more) == 0) break
@@ -325,7 +322,7 @@ build_process_graph <- function(recs, gens, outs, rec_io, gen_io, here, pool_nod
     s <- shape[[nodes$type[k]]]
     paste0("  ", nodes$id[k], s[1], gsub('"', "#quot;", nodes$label[k]), s[2])
   }, character(1))
-  edge_lines <- sprintf('  %s -->|"%s/m %s%s"| %s', edges$from, num(edges$rate), edges$item,
+  edge_lines <- sprintf('  %s -->|"%s%s%s"| %s', edges$from, num(edges$rate), ifelse(edges$item == POWER, " MW", paste0("/m ", edges$item)),
                         ifelse(edges$lines > 1, sprintf(" (%d %ss)", as.integer(edges$lines), edges$line), ""), edges$to)
 
   edges$rate <- round(edges$rate, 4)

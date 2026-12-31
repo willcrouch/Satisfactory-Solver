@@ -74,10 +74,7 @@ read_solve_request <- function(text) {
 
   tier       <- read_number(body, "tier", 9, 0, 9)
   base_power <- read_number(body, "base_power", 0, 0, 1e6)
-  max_power  <- isTRUE(body[["max_power"]])
   first_gen  <- min(GAME_DATA$generators$tier_unlocked[is.na(GAME_DATA$generators$node)])   # geysers aside
-  if (max_power && tier < first_gen)
-    stop(sprintf("Tier %s has no automated generators. They start at Tier %s", tier, first_gen), call. = FALSE)
   if (base_power == 0 && tier < first_gen)
     stop(sprintf("Tier %s has no automated generators, so enter your baseline grid power", tier), call. = FALSE)
 
@@ -85,15 +82,14 @@ read_solve_request <- function(text) {
   targets    <- above_zero(read_amounts(body, "targets", GAME_DATA$item_tiers$item))
   maximize   <- above_zero(read_amounts(body, "maximize", GAME_DATA$item_tiers$item))
   wanted     <- c(names(targets), names(maximize))
-  if (max_power && length(wanted) > 0) stop("Use max_power on its own, without targets or maximize", call. = FALSE)
-  if (!max_power && length(wanted) == 0) stop("Set a target amount or pick an item to maximize", call. = FALSE)
+  if (length(wanted) == 0) stop("Set a target amount or pick an item to maximize", call. = FALSE)
   unlock <- GAME_DATA$item_tiers$tier[match(wanted, GAME_DATA$item_tiers$item)]
   if (any(unlock > tier))
     stop(sprintf("%s needs Tier %s", wanted[unlock > tier][1], unlock[unlock > tier][1]), call. = FALSE)
 
   minimize <- body[["minimize"]]
-  if (max_power || length(maximize) > 0) {
-    if (!is.null(minimize)) stop("Use only one of maximize, minimize and max_power", call. = FALSE)
+  if (length(maximize) > 0) {
+    if (!is.null(minimize)) stop("Use only one of maximize and minimize", call. = FALSE)
   } else if (!is.null(minimize) && !(identical(minimize, "power") || identical(minimize, "inputs"))) {
     stop('minimize must be "power" or "inputs"', call. = FALSE)
   }
@@ -101,9 +97,9 @@ read_solve_request <- function(text) {
   resources <- read_nodes(body)
   geysers   <- read_geysers(body)
   if (length(resources) == 0) {
-    if (length(maximize) > 0 || (max_power && sum(geysers) == 0))
+    if (length(maximize) > 0 && !(POWER %in% names(maximize) && sum(geysers) > 0))   # geysers alone give electricity
       stop("Maximizing needs at least one resource node", call. = FALSE)
-    if (!max_power) resources <- NULL   # targets only: no caps, the answer is what they need
+    if (length(maximize) == 0) resources <- NULL   # targets only: no caps, the answer is what they need
   }
 
   locked <- body[["locked_recipes"]]
@@ -121,7 +117,6 @@ read_solve_request <- function(text) {
     allow_waste_storage = isTRUE(body[["allow_waste_storage"]]),
     use_peak_power      = isTRUE(body[["use_peak_power"]]),
     locked_recipes      = unlist(locked),
-    max_power           = max_power,
     geysers             = geysers
   )
 }

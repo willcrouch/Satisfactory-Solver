@@ -22,6 +22,8 @@ check_books <- function(r, resources, tier, slack = 0.05) {
   out <- setNames(r$outputs$rate_per_min, r$outputs$item)[names(net)]
   out[is.na(out)] <- 0
   check("every item balances: made - used = net output", max(abs(net - out)) < 0.1)
+  if (POWER %in% r$outputs$item)
+    check("electricity out is what was generated less what was used", abs(made(r, POWER) - (r$power$generated_mw - r$power$consumed_mw)) < 0.05)
 
   # One machine per node: never more extractors of a kind than nodes of that kind
   e <- merge(r$machines, gd$recipes[gd$recipes$is_extraction, c("recipe_id", "node")])
@@ -39,7 +41,7 @@ check_books <- function(r, resources, tier, slack = 0.05) {
   check("power covers consumption plus headroom",
         p$generated_mw + p$base_power_mw >= p$consumed_mw * (1 + slack) - 0.05)
   check("the map's edges deliver what the recipes use",
-        abs(sum(r$edges$rate[!startsWith(r$edges$from, "POOL_")]) -
+        abs(sum(r$edges$rate[!startsWith(r$edges$from, "POOL_") & r$edges$item != POWER]) -
               sum(pmax(c(m$rate_per_min * m$machines, g$rate_per_min * g$machines), 0))) < 0.5)
 }
 
@@ -173,7 +175,7 @@ cat("\nMost electricity from a set of nodes\n")
 alts <- gd$recipes$recipe_id[gd$recipes$is_alternate]
 left <- function(r) r$power$headroom_mw
 net  <- function(tier, res, ...) {
-  r <- solve_factory(gd, tier, res, power_slack = 0, max_power = TRUE, ...)
+  r <- solve_factory(gd, tier, res, maximize = list("Electricity" = 1), power_slack = 0, ...)
   if (r$status == "optimal") { show(r); cat(sprintf("  left for the grid: %.1f MW\n", left(r))); check_books(r, res, tier, slack = 0) }
   r
 }
@@ -202,6 +204,31 @@ check("nothing the AWESOME Sink refuses is left without storage", !any(none$outp
 check("nuclear still pays its way at Tier 9", any(grepl("^Nuclear", net(9, nuke)$generators$name)))
 check("storing waste never gives less", left(kept) >= left(none) - 0.01)
 
+cat("\nPlastic and rubber beside the electricity\n")
+beside <- function(targets, maximize = list("Electricity" = 1), res = list("Crude Oil" = c(0, 1, 0)), tier = 5, ...) {
+  r <- solve_factory(gd, tier, res, targets, maximize, locked_recipes = alts, ...)
+  show(r); check_books(r, res, tier)
+  r
+}
+check("a normal oil node alone leaves 150 Polymer Resin", abs(made(oil, "Polymer Resin") - 150) < 0.01)
+# By hand: that is 50 Plastic from 2.5 refineries (75 MW) and 50 water (8.33 MW)
+pl <- beside(list("Plastic" = 50))
+check("50 Plastic come out of the leftover resin, and 2,132.4 MW are left", abs(made(pl, POWER) - (left(oil) - 75 - 50 / 6)) < 0.01 && made(pl, "Polymer Resin") < 0.01)
+# or 75 Rubber from 3.75 refineries (112.5 MW) and 150 water (25 MW)
+ru <- beside(list("Rubber" = 75))
+check("or 75 Rubber, and 2,078.2 MW", abs(made(ru, POWER) - (left(oil) - 112.5 - 25)) < 0.01)
+more <- beside(list("Plastic" = 100))
+check("more than the resin gives takes oil from the generators", more$power$generated_mw < pl$power$generated_mw - 100)
+free <- beside(list(), list("Electricity" = 1, "Plastic" = 5))
+check("a weight of 5 finds the 50 Plastic by itself", abs(made(free, "Plastic") - 50) < 0.01 && abs(made(free, POWER) - made(pl, POWER)) < 0.01)
+fixed <- beside(list("Electricity" = 500, "Plastic" = 50), list(), NULL)
+check("electricity can be an amount: 500 MW", abs(made(fixed, POWER) - 500) < 0.01)
+check("too much of it says how much fits, in MW", grepl("Electricity 2215.7 MW|Electricity 221[0-5].. MW",
+      solve_factory(gd, 5, list("Crude Oil" = c(0, 1, 0)), list("Electricity" = 5000), locked_recipes = alts)$message))
+arrows <- pl$edges[pl$edges$item == POWER, ]
+check("the map sends it from the generators to the output", nrow(arrows) > 0 && all(startsWith(arrows$from, "G_")) && all(arrows$to == "OUT_Electricity") &&
+        abs(sum(arrows$rate) - made(pl, POWER)) < 0.01 && all(arrows$power) && grepl(" MW\"| OUT_Electricity", pl$mermaid, fixed = TRUE))
+
 cat("\nGeothermal\n")
 one_coal <- list("Coal" = c(0, 1, 0))
 coal4 <- net(4, one_coal)
@@ -209,7 +236,7 @@ geo <- net(4, one_coal, geysers = c(1, 1, 1))
 check("one geyser of each kind adds 700 MW", abs(left(geo) - left(coal4) - 700) < 0.01)
 check("half of that when planning for peak", abs(left(net(4, one_coal, geysers = c(1, 1, 1), use_peak_power = TRUE)) - left(coal4) - 350) < 0.01)
 check("none below Tier 4", abs(left(net(3, one_coal, geysers = c(1, 1, 1))) - left(coal)) < 0.01)
-only <- solve_factory(gd, 6, list(), power_slack = 0, max_power = TRUE, geysers = c(9, 13, 9))   # no items, so no books to check
+only <- solve_factory(gd, 6, list(), maximize = list("Electricity" = 1), power_slack = 0, geysers = c(9, 13, 9))   # no items, so no books to check
 check("every geyser on the map alone gives 7,100 MW", abs(left(only) - 7100) < 0.01 && nrow(only$machines) == 0)
 frames <- function(...) solve_factory(gd, 6, targets = list("Heavy Modular Frame" = 5), ...)
 with_geo <- frames(geysers = c(0, 0, 1))
@@ -221,7 +248,7 @@ check("and uses no more than the one it has",
 cat("\nOil wells\n")
 wells <- list("Crude Oil" = c(10, 12, 8, 8, 6, 4))   # every one on the map: 9,900 from nodes, 2,700 from wells
 oil_in <- function(tier) {
-  r <- solve_factory(gd, tier, wells, power_slack = 0, max_power = TRUE)
+  r <- solve_factory(gd, tier, wells, maximize = list("Electricity" = 1), power_slack = 0)
   check_books(r, wells, tier, slack = 0)
   r$inputs$rate_per_min[r$inputs$item == "Crude Oil"]
 }

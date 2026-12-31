@@ -16,10 +16,10 @@ caps  <- function(tier, nodes) setNames(rep(list(nodes), length(raw)), raw)[
 
 cases <- list()
 add <- function(tier, targets = list(), maximize = list(), minimize = "power", resources = NULL,
-                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0), max_power = FALSE, geysers = c(0, 0, 0)) {
+                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0), geysers = c(0, 0, 0)) {
   cases[[length(cases) + 1]] <<- list(tier = tier, targets = targets, maximize = maximize, minimize = minimize,
     resources = resources, power_slack = slack, base_power = base, allow_waste_storage = waste, use_peak_power = peak,
-    locked_recipes = as.list(locked), max_power = max_power, geysers = geysers)
+    locked_recipes = as.list(locked), geysers = geysers)
 }
 one <- function(item, value) setNames(list(value), item)
 for (k in seq_len(nrow(items))) {   # every item: each goal once, tiers and settings varied
@@ -40,7 +40,7 @@ add(6, one("Heavy Modular Frame", 200), resources = caps(6, c(0, 1, 0)))   # doe
 add(9, one("Ballistic Warp Drive", 50), resources = caps(9, c(1, 0, 0)))   # does not fit
 
 # Most electricity: every tier with generators, all resources and single ones
-power <- function(tier, resources, ...) add(tier, resources = resources, slack = 0, max_power = TRUE, ...)
+power <- function(tier, resources, ...) add(tier, maximize = one("Electricity", 1), resources = resources, slack = 0, ...)
 for (t in 3:9) {
   power(t, caps(t, c(0, 1, 0)))
   power(t, caps(t, c(2, 0, 1)), peak = TRUE, waste = TRUE)
@@ -50,6 +50,16 @@ for (t in 3:9) {
     if (all(fuel %in% names(here))) power(t, here[fuel], waste = t %% 2 == 0)
   }
 }
+
+# Plastic and rubber beside the electricity, as amounts or by weight, and electricity as an amount
+for (t in 5:9) for (locked in list(character(0), alts, alts[c(TRUE, FALSE)])) {
+  oil <- caps(t, c(0, 2, 1))[c("Crude Oil", if (t %% 2) c("Coal", "Sulfur"))]
+  add(t, list("Plastic" = 100, "Rubber" = 50), one("Electricity", 1), resources = oil, locked = locked)
+  for (w in c(1, 5, 20)) add(t, maximize = list("Electricity" = 1, "Plastic" = w), resources = oil, locked = locked)
+  add(t, one("Electricity", 5000), maximize = one("Rubber", 1), resources = oil, locked = locked)
+}
+for (t in 3:9) for (goal in c("power", "inputs")) add(t, one("Electricity", 750), minimize = goal, base = 100 * (t %% 2))
+add(5, one("Electricity", 1e5), resources = caps(5, c(0, 1, 0)))   # does not fit
 
 # Miners, belts and pipes differ by tier: pure nodes press hardest against them
 for (t in 0:9) {
@@ -76,16 +86,17 @@ add(6, maximize = one("Motor", 1), resources = caps(6, c(0, 1, 0)), geysers = c(
 add(6, one("Heavy Modular Frame", 200), resources = caps(6, c(0, 1, 0)), geysers = c(0, 0, 5))   # does not fit
 
 args <- c("tier", "targets", "maximize", "minimize", "resources", "power_slack", "base_power",
-          "allow_waste_storage", "use_peak_power", "locked_recipes", "max_power", "geysers")
+          "allow_waste_storage", "use_peak_power", "locked_recipes", "geysers")
 part <- as.integer(commandArgs(TRUE))
 if (length(part) == 2) cases <- cases[seq_along(cases) %% part[2] == part[1] %% part[2]]
 expected <- lapply(cases, function(case) {
   r <- do.call(solve_factory, c(list(game_data = gd), case[args[args %in% names(case)]]))
   if (r$status != "optimal") return(list(status = r$status, share = r$share_possible %||% -1))
   asked <- c(names(case$targets), names(case$maximize))
-  list(status = r$status, consumed = r$power$consumed_mw, left = r$power$headroom_mw,
+  rates <- r$outputs$rate_per_min[match(asked, r$outputs$item)]
+  list(status = r$status, consumed = r$power$consumed_mw,
        ore = sum(r$inputs$rate_per_min[r$inputs$item != "Water"]),
-       made = as.list(setNames(r$outputs$rate_per_min, r$outputs$item)[asked]))
+       made = as.list(setNames(ifelse(is.na(rates), 0, rates), asked)))   # 0: asked for, but not worth making
 })
 named <- function(x) if (length(x) == 0) setNames(list(), character(0)) else x   # {} rather than []
 cases <- lapply(cases, function(case) { case$targets <- named(case$targets); case$maximize <- named(case$maximize); case })

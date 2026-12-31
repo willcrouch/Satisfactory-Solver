@@ -6,8 +6,10 @@ const SatisfactorySolver = (() => {
   const WASTE_ITEMS = ["Uranium Waste", "Non-Fissile Uranium", "Plutonium Pellet", "Encased Plutonium Cell",
     "Plutonium Waste", "Ficsonium", "Ficsonium Fuel Rod"];
   const FREE_INPUT = "Water";   // not counted as an input, and only capped when a cap is given
+  const POWER = "Electricity";  // an output like any other, in MW: what the generators make less what the machines use
   const CANNOT_MAKE = { status: "infeasible", share_possible: 0, message: "None of this can be made with these resources, power and recipes" };
   const NO_POWER = { status: "infeasible", share_possible: 0, message: "These nodes cannot make more electricity than their own machines use" };
+  const amountText = (item, x) => x.toFixed(1) + (item === POWER ? " MW" : "/min");
   const NODES = ["impure", "normal", "pure", "impure well", "normal well", "pure well"];   // oil has both
   const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
   const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
@@ -56,8 +58,8 @@ const SatisfactorySolver = (() => {
     };
     const wanted = { ...r.targets, ...r.maximize };
     const firstGenerator = Math.min(...data.generators.filter((g) => !g.node).map((g) => g.tier_unlocked));   // geysers aside
-    if (r.max_power && r.tier < firstGenerator) throw new Error(`Tier ${r.tier} has no automated generators. They start at Tier ${firstGenerator}.`);
-    if (!r.max_power && Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
+    if (POWER in wanted && r.tier < firstGenerator) throw new Error(`Tier ${r.tier} has no automated generators. They start at Tier ${firstGenerator}.`);
+    if (Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
     for (const [name, value] of Object.entries(wanted)) {
       amount(value, name);
       const known = data.item_tiers.find((i) => i.item === name);
@@ -70,12 +72,12 @@ const SatisfactorySolver = (() => {
     range(r.base_power, "Already on the grid", MAX);
     if (r.base_power === 0 && r.tier < firstGenerator)
       throw new Error(`Tier ${r.tier} has no automated generators, so enter the power you already have on the grid.`);
-    if ((r.max_power || Object.keys(r.maximize).length > 0) && !r.resources)
+    if (Object.keys(r.maximize).length > 0 && !r.resources)
       throw new Error("Making as much as possible needs at least one node.");
   }
 
-  // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs",
-  //          max_power true for the most electricity left after the machines' own use (no items),
+  // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs"
+  //          (Electricity counts as an item, in MW),
   //          resources {raw: [impure, normal, pure] nodes, for Crude Oil optionally followed by
   //          the same three for wells} (left out = none, except Water: a
   //          number of extractors, left out = no limit) or null for no limits, which counts
@@ -101,7 +103,10 @@ const SatisfactorySolver = (() => {
       ...here.recipe_io.filter((l) => recById.has(l.recipe_id)).map((l) => ({ of: recById.get(l.recipe_id), item: l.item, rate: l.rate_per_min })),
       ...data.generator_io.filter((l) => genById.has(l.gen_id)).map((l) => ({ of: genById.get(l.gen_id), item: l.item, rate: l.rate_per_min })),
     ];
-    const items = [...new Set(io.map((l) => l.item))].sort();
+    const power = !(POWER in targets || POWER in maximize) ? [] : [
+      ...recs.map((r) => ({ of: r, item: POWER, rate: -r.mw })), ...gens.map((g) => ({ of: g, item: POWER, rate: g.power_mw })),
+    ];
+    const items = [...new Set([...io, ...power].map((l) => l.item))].sort();
     const y = new Map(items.map((item, k) => [item, "y" + k]));   // net output per item
     if (![...Object.keys(targets), ...Object.keys(maximize)].every((item) => y.has(item))) return CANNOT_MAKE;
     const extraction = io.filter((l) => l.of.is_extraction);
@@ -109,7 +114,7 @@ const SatisfactorySolver = (() => {
 
     // Mass balance per item: made - used - net output = 0
     const rows = items.map((item, k) =>
-      `m${k}: ${terms([...io.filter((l) => l.item === item).map((l) => [l.rate, l.of.v]), [-1, y.get(item)]])} = 0`);
+      `m${k}: ${terms([...[...io, ...power].filter((l) => l.item === item).map((l) => [l.rate, l.of.v]), [-1, y.get(item)]])} = 0`);
     // Targets: net output >= share * amount
     Object.entries(targets).forEach(([item, amount], k) => rows.push(`t${k}: ${terms([[1, y.get(item)], [-amount, "share"]])} >= 0`));
     // Power: generated + base >= (1 + slack) * consumed
@@ -117,10 +122,7 @@ const SatisfactorySolver = (() => {
 
     // Goal (the solver maximises, so anything minimised is negative)
     const cost = new Map([...recs.map((r) => [r.v, -TIE_BREAKER * r.mw]), ...gens.map((g) => [g.v, -TIE_BREAKER * g.power_mw])]);
-    if (request.max_power) {
-      for (const r of recs) cost.set(r.v, -r.mw);
-      for (const g of gens) cost.set(g.v, g.power_mw);
-    } else if (Object.keys(maximize).length > 0) {
+    if (Object.keys(maximize).length > 0) {
       for (const [item, weight] of Object.entries(maximize)) cost.set(y.get(item), weight);
     } else if (minimize === "inputs") {
       for (const l of inputs) cost.set(l.of.v, cost.get(l.of.v) - l.rate);
@@ -155,7 +157,7 @@ const SatisfactorySolver = (() => {
         status: "infeasible", share_possible: share,
         message: share > 0
           ? `Your resources and power only cover ${(100 * share).toFixed(1)}% of the target: ` +
-            Object.entries(targets).map(([item, amount]) => `${item} ${(amount * share).toFixed(1)}/min`).join(", ")
+            Object.entries(targets).map(([item, amount]) => `${item} ${amountText(item, amount * share)}`).join(", ")
           : CANNOT_MAKE.message,
       };
     }
@@ -170,9 +172,8 @@ const SatisfactorySolver = (() => {
     const outputs = items.map((item) => ({ item, rate_per_min: value(y.get(item)) }))
       .filter((o) => o.rate_per_min > ACTIVE_TOL)
       .sort((a, b) => asked(b.item) - asked(a.item) || b.rate_per_min - a.rate_per_min);
-    if (request.max_power) {
-      if (generated - consumed < 0.01) return NO_POWER;
-    } else if (Object.keys(targets).length === 0 && !outputs.some((o) => asked(o.item))) return CANNOT_MAKE;
+    if (Object.keys(targets).length === 0 && !outputs.some((o) => asked(o.item)))
+      return Object.keys(maximize).join() === POWER ? NO_POWER : CANNOT_MAKE;
 
     return {
       status: "optimal",
@@ -205,12 +206,16 @@ const SatisfactorySolver = (() => {
     const nodes = [
       ...recs.map((r) => ({ id: idOf(r), type: "recipe", name: r.name, label: `${r.name}<br/>${r.count.toFixed(2)}x ${r.building} (${show(r.count * r.mw)} MW)` })),
       ...gens.map((g) => ({ id: idOf(g), type: "generator", name: g.name, label: `${g.name}<br/>${g.count.toFixed(2)}x (+${show(g.count * g.power_mw)} MW)` })),
-      ...outputs.map((o) => ({ id: "OUT_" + safe(o.item), type: "output", name: o.item, label: `Output: ${o.item}<br/>${show(o.rate_per_min)}/min` })),
+      ...outputs.map((o) => ({ id: "OUT_" + safe(o.item), type: "output", name: o.item, label: `Output: ${o.item}<br/>${show(o.rate_per_min)}${o.item === POWER ? " MW" : "/min"}` })),
     ];
 
     const active = new Set([...recs, ...gens]);
+    // Each generator's share of the electricity that goes out
+    const out = outputs.find((o) => o.item === POWER)?.rate_per_min ?? 0;
+    const generated = sum(gens.map((g) => g.count * g.power_mw));
     const flows = [
       ...io.filter((l) => active.has(l.of)).map((l) => ({ id: idOf(l.of), item: l.item, rate: l.rate * l.of.count })),
+      ...(out > 0 ? gens.map((g) => ({ id: idOf(g), item: POWER, rate: (out * g.count * g.power_mw) / generated })) : []),
       ...outputs.map((o) => ({ id: "OUT_" + safe(o.item), item: o.item, rate: -o.rate_per_min })),
     ];
     let edges = [];
@@ -228,12 +233,13 @@ const SatisfactorySolver = (() => {
       }
     }
     edges = edges.filter((e) => e.rate > ACTIVE_TOL).map((e) => {
+      if (e.item === POWER) return { ...e, lines: 1, line: null };
       const line = lineOf(e.item), lines = Math.ceil(e.rate / line.rate_per_min - 1e-3);
       return { ...e, lines: Math.max(1, lines), line: line.kind };
     });
 
-    // The electricity path: generators, and everything whose output ends up in one
-    const path = new Set(nodes.filter((n) => n.type === "generator").map((n) => n.id));
+    // The electricity path: generators, what they give, and everything whose output ends up in one
+    const path = new Set(nodes.filter((n) => n.type === "generator" || (n.type === "output" && n.name === POWER)).map((n) => n.id));
     for (let size = -1; size !== path.size;) {
       size = path.size;
       for (const e of edges) if (path.has(e.to)) path.add(e.from);
@@ -251,13 +257,13 @@ const SatisfactorySolver = (() => {
     const shape = { recipe: ['["', '"]'], generator: ['(["', '"])'], output: ['[["', '"]]'], pool: ['(("', '"))'] };
     const mermaid = ["flowchart LR",
       ...nodes.map((n) => `  ${n.id}${shape[n.type][0]}${n.label.replace(/"/g, "#quot;")}${shape[n.type][1]}`),
-      ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}/m ${e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}"| ${e.to}`),
+      ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}${e.item === POWER ? " MW" : "/m " + e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}"| ${e.to}`),
       ...green,
     ].join("\n");
     return { nodes, edges: edges.map((e) => ({ ...e, rate: round(e.rate, 4) })), mermaid };
   }
 
-  return { solve, atTier, FREE_INPUT, NODES };
+  return { solve, atTier, FREE_INPUT, POWER, NODES };
 })();
 
 if (typeof module !== "undefined") module.exports = SatisfactorySolver;   // for the Node test

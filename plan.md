@@ -6,7 +6,7 @@ Build a decoupled web application for planning optimal Satisfactory 1.0+ product
 1. **Tier Selection:** Filter all unlocked buildings, recipes, and generators by selected Milestone Tier (`0–9`).
 2. **Resource Constraints:** Allow a limit on impure, normal and pure nodes for each raw resource, or no limits when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
    * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
-   * **2b. Most electricity:** From the nodes of one area, the most electricity left for the grid after the area's own machines are paid for.
+   * **2b. Most electricity:** From the nodes of one area, the most electricity left for the grid after the area's own machines are paid for. Electricity is also an item in the ordinary goals, in MW, so a plan can make set amounts of Plastic and Rubber and as much electricity as possible from the rest.
    * **2c. Miners, belts and pipes:** Set by the tier. A machine moves each item over one belt or pipe, so it gives no more than the best one unlocked can carry. Miners and other extractors always run at 250%.
 3. **Alternate Recipes:** All alternate recipes count as available once their building and input items are reachable at or below the selected tier, except the ones the user unticks.
 4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
@@ -115,17 +115,18 @@ Swap `power_mw` for `power_mw_peak` (and geothermal for its lowest output) if `u
 * **Decision Variables** (all $\ge 0$):
   * $x_r$: Clock-adjusted machine count for recipe $r$ (fractional values = underclocking).
   * $g_p$: Generator count for fuel profile $p$. For geothermal, at most the number of geysers of that kind.
-  * $y_i$: Net final output / AWESOME Sink surplus of item $i$ per minute.
-* **Objective** (one of four; the first three also get the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
-  * As much as possible: $\max \sum_{i} w_i y_i$, where $w_i$ are user weights. With several items this tends to put everything into one; set amounts for a mix.
+  * $y_i$: Net final output / AWESOME Sink surplus of item $i$ per minute. When Electricity is asked for it is one of these items, in MW.
+* **Objective** (one of three, each with the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
+  * As much as possible: $\max \sum_{i} w_i y_i$, where $w_i$ are user weights. With several items this tends to put everything into one; set amounts for a mix. Next to Electricity a weight is what one a minute is worth in MW. The page starts items at 5: over 120 oil setups (T5–9, all, none or half of the alternates) that used up all leftover Polymer Resin and cost the generators under 2%, while 8 did not hold.
   * Least electricity: $\min \sum_{r} \text{MW}_r x_r$
   * Least raw inputs: $\min$ of total raw resources extracted per minute, every resource counting the same and Water not counted.
-  * Most electricity: $\max \sum_{p} \text{MW}_p g_p - \sum_{r} \text{MW}_r x_r$, with no items asked for, no slack and no baseline power.
+  * The "Max electricity" tab is the first of these with Electricity alone, no slack and no baseline power.
 
   The $-10^{-6} \cdot \text{MW}$ tie-breaker eliminates idle machines or wasted power on degenerate optima.
 * **Constraints:**
   1. **Mass Balance (per item $i$):**
      $$\sum_r \text{IO}_{i,r} x_r + \sum_p \text{GenIO}_{i,p} g_p - y_i = 0$$
+     For Electricity, when it is asked for: $\sum_p \text{MW}_p g_p - \sum_r \text{MW}_r x_r - y = 0$. Baseline power does not count towards it.
   2. **Nodes (per raw resource $m$ and kind of node $k$):**
      $$x_{m,k} \le \text{Nodes}_{m,k}$$
      *(A resource left out has no nodes, so the LP cannot invent unbounded ore. Water is a number of extractors, with no limit unless one is given. With set amounts and no resources given at all, nothing is limited, normal nodes are counted on, and the answer is what the factory needs.)*
@@ -144,7 +145,7 @@ Swap `power_mw` for `power_mw_peak` (and geothermal for its lowest output) if `u
 3. For each active item, allocate producer flows proportionally across consumers (`recipe inputs + generator inputs + net outputs`) and emit:
    * Edge objects: `{ from, to, item, rate, lines, line }`, where `lines` is the least number of belts or pipes that carry it. The label says so when it is more than one.
    * Mermaid edges: `SRC -->|"100.0/m Iron Ingot"| DST`
-4. **Electricity Path:** Generators are solid green, and every node and arrow whose flow ends up in a generator is outlined green. Nodes and edges carry `power: true` for the same.
+4. **Electricity Path:** Generators are solid green, and every node and arrow whose flow ends up in a generator is outlined green, as is an Electricity output, which each generator feeds in proportion. Nodes and edges carry `power: true` for the same.
 5. **Enhancement for Large Graphs:** If an item has $\ge 3$ active producers AND $\ge 3$ active consumers, optionally route it through a lightweight virtual pool node (`POOL_<item>`) to reduce visual edge crossings.
 
 ---
@@ -197,7 +198,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 }
 ```
 
-`resources` are nodes: `[impure, normal, pure]`, for Crude Oil optionally followed by three counts for wells, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. For the most electricity, send `"max_power": true` with `resources` and none of those three; `headroom_mw` is then what is left for the grid (send `"power_slack": 0`). `"locked_recipes"` lists the ids of alternates not unlocked yet. `"geysers": [impure, normal, pure]` adds geothermal power. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+`resources` are nodes: `[impure, normal, pure]`, for Crude Oil optionally followed by three counts for wells, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. `"Electricity"` works in both as an item, in MW: what is generated less what the machines use. `"locked_recipes"` lists the ids of alternates not unlocked yet. `"geysers": [impure, normal, pure]` adds geothermal power. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
 
 **Response Payload (`@serializer unboxedJSON`):**
 ```json
@@ -250,6 +251,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * Checkboxes: `Use Peak Variable Power` (default off), `Allow Radioactive Waste Storage` (default off).
 3. **Target Outputs Builder:**
    * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).
+   * Electricity is in the list from Tier 3, with amounts in MW. Next to it, a maximized item starts at weight 5.
    * When nothing is maximized: use the least electricity, or the least raw inputs.
 4. **Available Resources Panel:**
    * Each row shows its total per minute at the chosen tier, from the extraction and belt tables above. Water is a number of Water Extractors; blank means no limit.
@@ -273,6 +275,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
    * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms nothing the AWESOME Sink refuses is left over.
    * **Most electricity:** one normal Coal node at Tier 3 leaves 523.2 MW (8 generators on one belt of 120, less a Miner Mk.1 at 250% and 3 Water Extractors) and at Tier 8, without alternates, 2,548.9 MW; one normal Crude Oil node at Tier 5 without alternates leaves 2,215.7 MW.
+   * **Plastic and rubber beside the electricity:** one normal Crude Oil node at Tier 5 without alternates leaves 150 Polymer Resin; asking for 50 Plastic uses exactly that and leaves 2,132.4 MW.
    * Tests A–C and the goals run with `Rscript api/tests/smoke_tests.R`.
 
 ### Deployment

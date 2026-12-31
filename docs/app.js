@@ -123,7 +123,14 @@ const alternates = () => data.recipes.filter((r) => r.is_alternate && r.tier_unl
 const itemsAtTier = () =>
   data.item_tiers.filter((i) => i.tier <= state.tier && !data.raw_resources.includes(i.item))
     .map((i) => i.item).sort((a, b) => a.localeCompare(b));
+const isPower = (item) => item === SatisfactorySolver.POWER;   // counted in MW, not per minute
 const tierOf = (name) => data.item_tiers.find((i) => i.item === name)?.tier ?? 0;
+// With electricity in the mix, an item starts at a weight that uses up leftovers and no fuel
+const LEFTOVER_WEIGHT = 5;
+function startWeights() {
+  if (!state.goals.some((g) => g.how === "max" && isPower(g.item))) return;
+  for (const g of state.goals) if (g.how === "max" && !isPower(g.item) && Number(g.value) === 1) g.value = LEFTOVER_WEIGHT;
+}
 const maximizing = () => state.goals.some((g) => g.how === "max");
 
 function render() {
@@ -141,8 +148,11 @@ function render() {
 
   const max = maxRows > 0;
   $("minimize").disabled = max;
-  $("goal-hint").textContent = maxRows > 1
-    ? "Weights say how much each item is worth. The solver may put everything into the best one, so set amounts if you need a mix."
+  const maxPower = state.goals.some((g) => g.how === "max" && isPower(g.item));
+  $("goal-hint").textContent = maxPower && maxRows > 1
+    ? `An item's weight is how many MW one a minute is worth to you. ${LEFTOVER_WEIGHT} turns leftover Polymer Resin into Plastic or Rubber and leaves the generators their fuel; higher weights start to take it. Set amounts if you need a mix.`
+    : maxPower ? "Amounts are met in the way that leaves the most electricity, so leftovers such as Polymer Resin are used first."
+    : maxRows > 1 ? "Weights say how much each item is worth. The solver may put everything into the best one, so set amounts if you need a mix."
     : max ? "Amounts are met first, then the rest goes into the item you want most of."
       : "Leftover by-products are allowed.";
 
@@ -231,19 +241,22 @@ function goalRow(g, index, items, maxRows) {
     ...(later.length ? [el("optgroup", { label: "Needs a higher tier" },
       ...later.map((i) => el("option", { value: i.item, textContent: `${i.item} (Tier ${i.tier})`, disabled: true })))] : []));
   item.value = g.item;
-  item.addEventListener("change", () => { g.item = item.value; changed(); });
+  item.addEventListener("change", () => {
+    g.item = item.value; startWeights(); changed(); render();
+    $("goals").children[index].querySelector("select").focus();
+  });
 
   const remove = el("button", { type: "button", className: "quiet", textContent: "Remove", disabled: state.goals.length === 1 });
   remove.addEventListener("click", () => { state.goals.splice(index, 1); changed(); render(); });
 
   const how = el("select", { ariaLabel: "How much" },
-    el("option", { value: "amount", textContent: "This many per minute" }),
-    el("option", { value: "max", textContent: "As many as possible" }));
+    el("option", { value: "amount", textContent: isPower(g.item) ? "This many MW" : "This many per minute" }),
+    el("option", { value: "max", textContent: isPower(g.item) ? "As much as possible" : "As many as possible" }));
   how.value = g.how;
-  how.addEventListener("change", () => { g.how = how.value; if (g.how === "max") g.value = 1; changed(); render(); });
+  how.addEventListener("change", () => { g.how = how.value; if (g.how === "max") { g.value = 1; startWeights(); } changed(); render(); });
 
   const needsValue = g.how === "amount" || maxRows > 1;
-  const value = el("input", { type: "number", min: 0, max: 1000000, step: "any", value: g.value, ariaLabel: g.how === "max" ? "Weight" : "Amount per minute" });
+  const value = el("input", { type: "number", min: 0, max: 1000000, step: "any", value: g.value, ariaLabel: g.how === "max" ? "Weight" : isPower(g.item) ? "Amount in MW" : "Amount per minute" });
   value.addEventListener("input", () => { g.value = value.value; changed(); });
 
   return el("div", { className: "goal" }, item, remove,
@@ -317,6 +330,7 @@ function setUp() {
 // ---------------------------------------------------------------- solving
 function buildRequest() {
   const targets = {}, maximize = {}, power = onPower();
+  if (power) maximize[SatisfactorySolver.POWER] = 1;
   for (const g of power ? [] : state.goals) {
     const group = g.how === "max" ? maximize : targets;
     if (g.item in targets || g.item in maximize) throw new Error(`${g.item} is listed twice.`);
@@ -324,7 +338,7 @@ function buildRequest() {
     if (!(group[g.item] > 0)) throw new Error(`Enter an amount above 0 for ${g.item}.`);
   }
   const request = {
-    tier: state.tier, targets, maximize, minimize: state.minimize, max_power: power, resources: null,
+    tier: state.tier, targets, maximize, minimize: state.minimize, resources: null,
     power_slack: power ? 0 : Number(state.slack) / 100, base_power: power ? 0 : Number(state.base),
     allow_waste_storage: state.waste, use_peak_power: state.peak, locked_recipes: state.off,
     geysers: geothermal() ? nodesOf("Geysers").map((n) => Number(n) || 0) : [0, 0, 0],
@@ -337,7 +351,7 @@ function buildRequest() {
     for (const s of sources.filter((s) => s.tier <= state.tier))
       request.resources[s.item] = [...(request.resources[s.item] ?? []), ...nodesOf(s.name).map((n) => Number(n) || 0)];
     for (const [item, nodes] of Object.entries(request.resources)) if (!nodes.some((n) => n !== 0)) delete request.resources[item];
-    if (Object.keys(request.resources).length === 0 && !(power && anyGeyser)) throw new Error("Enter at least one node you can use.");
+    if (Object.keys(request.resources).length === 0 && !(anyGeyser && SatisfactorySolver.POWER in maximize)) throw new Error("Enter at least one node you can use.");
     const water = SatisfactorySolver.FREE_INPUT;
     if (area().water !== "" && tierOf(water) <= state.tier) request.resources[water] = Number(area().water);
   }
@@ -370,24 +384,23 @@ async function showAnswer() {
   const p = answer.power;
   const kpi = (name, mw) => el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: num(mw) + " MW" }));
   const power = onPower();
+  const asked = new Set(power ? [SatisfactorySolver.POWER] : state.goals.map((g) => g.item));
   $("kpis").replaceChildren(...(power ? [
     kpi("Left for your grid", p.headroom_mw), kpi("Generated", p.generated_mw), kpi("Used by this area", p.consumed_mw),
   ] : [
     kpi("Power used", p.consumed_mw),
     kpi(`Needed with ${num(p.slack_pct, 0)}% headroom`, p.required_with_slack),
     kpi(p.base_power_mw > 0 ? "Generated, plus grid" : "Generated", p.generated_mw + p.base_power_mw),
-    kpi("Spare", p.headroom_mw),
+    asked.has(SatisfactorySolver.POWER) ? kpi("Left for your grid", p.generated_mw - p.consumed_mw) : kpi("Spare", p.headroom_mw),
   ]));
 
-  const asked = new Set(power ? [] : state.goals.map((g) => g.item));
   const rates = (id, rows, note) => $(id).replaceChildren(
     el("thead", {}, el("tr", {}, el("th", { textContent: "Item" }), el("th", { className: "num", textContent: "Per minute" }))),
     el("tbody", {}, ...rows.map((r) => el("tr", { className: asked.has(r.item) ? "asked" : "" },
-      el("td", { textContent: r.item + note(r.item) }), el("td", { className: "num", textContent: num(r.rate_per_min) })))));
+      el("td", { textContent: r.item + note(r.item) }), el("td", { className: "num", textContent: num(r.rate_per_min) + (isPower(r.item) ? " MW" : "") })))));
   rates("outputs", answer.outputs, (item) => (asked.has(item) ? "" : " (left over)"));
   rates("inputs", [...answer.inputs].sort((a, b) => b.rate_per_min - a.rate_per_min), () => "");
-  for (const [id, text] of [["outputs", "Nothing left over"], ["inputs", "Nothing"]])
-    if (answer[id].length === 0) $(id).replaceChildren(el("tbody", {}, el("tr", {}, el("td", { textContent: text }))));
+  if (answer.inputs.length === 0) $("inputs").replaceChildren(el("tbody", {}, el("tr", {}, el("td", { textContent: "Nothing" }))));   // geysers alone
 
   const heldBack = (m) => (m.machines > 0.999 ? m.limited_by : null);   // part of one machine still has room
   table("machines", answer.machines, [
@@ -412,7 +425,7 @@ async function showAnswer() {
   const names = Object.fromEntries(answer.nodes.map((n) => [n.id, n.type === "output" ? "Output" : n.name]));
   $("map-text").replaceChildren(...answer.edges.map((e) => el("div", {
     className: e.power ? "feeds" : "",
-    textContent: `${(num(e.rate) + "/m").padStart(12)} ${e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}:  ${names[e.from]} → ${names[e.to]}`,
+    textContent: `${(num(e.rate) + (isPower(e.item) ? " MW" : "/m")).padStart(12)} ${e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}:  ${names[e.from]} → ${names[e.to]}`,
   })));
   $("power-key").hidden = !answer.nodes.some((n) => n.power);
   $("lines-key").hidden = !answer.edges.some((e) => e.lines > 1);
