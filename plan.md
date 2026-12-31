@@ -4,9 +4,9 @@
 Build a decoupled web application for planning optimal Satisfactory 1.0+ production chains using Linear Programming (LP):
 
 1. **Tier Selection:** Filter all unlocked buildings, recipes, and generators by selected Milestone Tier (`0–9`).
-2. **Resource Constraints:** Allow configurable per-minute caps for 12 raw resources, or no caps when amounts are set. Water is never capped: it only costs the extractor's electricity.
+2. **Resource Constraints:** Allow configurable per-minute caps for 12 raw resources, or no caps when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
    * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
-3. **Alternate Recipes:** Assume all alternate recipes are unlocked and available once their building and input items are reachable at or below the selected tier.
+3. **Alternate Recipes:** All alternate recipes count as available once their building and input items are reachable at or below the selected tier, except the ones the user unticks.
 4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
    * **4a. Configurable Power Slack:** Enforce a user-defined headroom buffer (default `5%`, i.e., `1.05x` total consumed MW).
 5. **Text-Based Process Flow Mapping:** Render clean, image-free process maps showing exact item flows from raw extraction through intermediates to final output (e.g., `100/m Iron Ore -> 100/m Iron Ingot -> 100/m Iron Rod -> 500/m Screws`) using **Mermaid.js** (with raw `nodes`/`edges` JSON also returned for future Cytoscape.js upgrades).
@@ -104,7 +104,7 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
      $$\sum_r \text{IO}_{i,r} x_r + \sum_p \text{GenIO}_{i,p} g_p - y_i = 0$$
   2. **Raw Resource Caps (per raw resource $m$):**
      $$\sum_{r \in \text{Extract}(m)} \text{IO}_{m,r} x_r \le \text{Available}_m$$
-     *(Default omitted raw resources to `0` so the LP cannot invent unbounded ore. Water has no cap. With set amounts and no resources given at all, nothing is capped and the answer is what the factory needs.)*
+     *(Default omitted raw resources to `0` so the LP cannot invent unbounded ore. Water has no cap unless one is given. With set amounts and no resources given at all, nothing is capped and the answer is what the factory needs.)*
   3. **Electricity Balance with Slack ($\alpha$):**
      $$\sum_p \text{MW}_p g_p - (1 + \alpha) \sum_r \text{MW}_r x_r \ge -\text{BasePower}$$
   4. **Radioactive Waste Protection:**
@@ -171,7 +171,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 }
 ```
 
-`targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+`targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
 
 **Response Payload (`@serializer unboxedJSON`):**
 ```json
@@ -215,7 +215,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 ### UI Sections & Controls
 1. **Status:** shows when the solver has loaded. Settings are kept in `localStorage`.
 2. **Tier & Solver Controls:**
-   * Tier selector dropdown (`Tier 0` through `Tier 9`). Changing Tier immediately filters the available target items and greys out/hides raw resources not yet unlocked.
+   * Tier selector dropdown (`Tier 0` through `Tier 9`). Changing Tier greys out target items (with the tier they need) and raw resources not yet unlocked. A folded checklist turns single alternate recipes off.
    * **Power Slack (%)** numeric input (default `5`).
    * **Baseline Grid Power (MW)** numeric input (default `0`, for factories drawing from an existing global grid).
    * Checkboxes: `Use Peak Variable Power` (default off), `Allow Radioactive Waste Storage` (default off).
@@ -223,7 +223,8 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).
    * When nothing is maximized: use the least electricity, or the least raw inputs.
 4. **Available Resources Panel:**
-   * A "limit what I can use" switch, then numeric inputs for the 12 capped raw resources (`rate/min`), plus quick-fill helper buttons (e.g., `Clear All`, `Starter T3`, `Midgame T6`, `Endgame T9`).
+   * Per node, impure / normal / pure, at 250% clock speed: ore 300 / 600 / 1200 (Miner Mk.3), Crude Oil 150 / 300 / 600, Nitrogen Gas 75 / 150 / 300. Water is a number of Water Extractors x 120; blank means no limit.
+   * A "limit what I can use" switch, then one row per resource with the number of impure, normal and pure nodes, plus
 5. **Results Dashboard:**
    * **Power KPI Cards:** Consumed MW, Required MW (with slack), Generated MW (incl. base), Net Headroom MW.
    * **Process Map Panel:** Renders `response.mermaid` using `mermaid.render()` inside a scrollable/zoomable SVG container, plus a `"Copy Mermaid"` button and `"Toggle Raw Text Flow"` view (plain-text edge list for fast reading).
@@ -237,7 +238,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 1. Run `Rscript api/data/build_game_data.R` and verify 269 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
 2. Start `plumber.R` and verify:
    * `GET /health` returns `status: "ok"`.
-   * `GET /metadata` returns 12 capped raw resources and tier-sorted items.
+   * `GET /metadata` returns 13 raw resources and tier-sorted items.
    * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (15.78/min through `Stitched Iron Plate (Alt)`, better than 12.14/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
    * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
    * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms `Uranium Waste` net output equals `0`.

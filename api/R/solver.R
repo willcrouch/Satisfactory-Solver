@@ -6,7 +6,7 @@ library(ROI.plugin.highs)
 library(slam)
 
 WASTE_ITEMS <- c("Uranium Waste", "Plutonium Waste")
-FREE_INPUT  <- "Water"   # never capped and not counted as an input: it only costs power
+FREE_INPUT  <- "Water"   # not counted as an input, and only capped when a cap is given
 ACTIVE_TOL  <- 1e-4   # anything smaller is solver noise
 TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 
@@ -14,21 +14,25 @@ TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 # maximize:  named list, weight of each item to make as much of as possible
 # minimize:  "power" (MW used) or "inputs" (raw resources per minute, water aside);
 #            applies when nothing is maximized
-# resources: named list, per-minute cap for each raw resource (left out = 0),
-#            or NULL for no caps at all
+# resources: named list, per-minute cap for each raw resource (left out = 0, except
+#            Water, which is then not capped), or NULL for no caps at all
+# locked_recipes: ids of recipes not unlocked yet
 solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
                           maximize = list(), minimize = c("power", "inputs"),
                           power_slack = 0.05, base_power = 0,
-                          allow_waste_storage = FALSE, use_peak_power = FALSE) {
+                          allow_waste_storage = FALSE, use_peak_power = FALSE,
+                          locked_recipes = character(0)) {
   minimize <- match.arg(minimize)
 
-  recs <- game_data$recipes[game_data$recipes$tier_unlocked <= tier, ]
+  recs <- game_data$recipes[game_data$recipes$tier_unlocked <= tier &
+                              !game_data$recipes$recipe_id %in% unlist(locked_recipes), ]
   gens <- game_data$generators[game_data$generators$tier_unlocked <= tier, ]
   if (use_peak_power) recs$power_mw <- recs$power_mw_peak
 
   rec_io <- game_data$recipe_io[game_data$recipe_io$recipe_id %in% recs$recipe_id, ]
   gen_io <- game_data$generator_io[game_data$generator_io$gen_id %in% gens$gen_id, ]
   items  <- sort(unique(c(rec_io$item, gen_io$item)))
+  if (!all(c(names(targets), names(maximize)) %in% items)) return(cannot_make())
 
   # --- Variables: x = machines per recipe, g = generators, y = net output per item,
   #     share = part of the targets that is met (fixed at 1 in a normal solve) ---
@@ -51,9 +55,10 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   # --- Raw resource caps: extraction only, so Converter-made ore is not capped ---
   ext    <- rec_io[rec_io$recipe_id %in% recs$recipe_id[recs$is_extraction], ]
   inputs <- ext[ext$item != FREE_INPUT, ]
-  capped <- if (is.null(resources)) character(0) else unique(inputs$item)
+  limits <- if (is.null(resources[[FREE_INPUT]])) inputs else ext
+  capped <- if (is.null(resources)) character(0) else unique(limits$item)
   caps   <- vapply(capped, function(m) as.numeric(resources[[m]] %||% 0), numeric(1))
-  in_cap <- inputs[inputs$item %in% capped, ]
+  in_cap <- limits[limits$item %in% capped, ]
   A_res  <- simple_triplet_matrix(
     i = match(in_cap$item, capped),
     j = idx_x[match(in_cap$recipe_id, recs$recipe_id)],
@@ -125,7 +130,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
         sprintf("Your resources and power only cover %.1f%% of the target: %s", 100 * share,
                 paste(sprintf("%s %.1f/min", names(amounts), amounts * share), collapse = ", "))
       } else {
-        "None of the target can be made with these resources and power"
+        cannot_make()$message
       },
       share_possible = share
     ))
@@ -146,6 +151,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   gens$mw <- gens$machines * gens$power_mw
   outs <- data.frame(item = items, rate_per_min = v[idx_y])
   outs <- outs[outs$rate_per_min > ACTIVE_TOL, ]
+  if (n_t == 0 && !any(outs$item %in% names(weights))) return(cannot_make())
   outs <- outs[order(!outs$item %in% c(names(amounts), names(weights)), -outs$rate_per_min), ]  # asked-for items first
 
   graph <- build_process_graph(recs, gens, outs, rec_io, gen_io)
@@ -175,6 +181,11 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
     edges   = graph$edges,
     mermaid = graph$mermaid
   )
+}
+
+cannot_make <- function() {
+  list(status = "infeasible", share_possible = 0,
+       message = "None of this can be made with these resources, power and recipes")
 }
 
 # Turns an active solution into nodes, edges and a Mermaid flowchart. Each

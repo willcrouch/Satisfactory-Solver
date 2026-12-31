@@ -88,7 +88,18 @@ button.quiet[aria-pressed="true"] { border-color: var(--accent); }
 
 .presets { display: flex; flex-wrap: wrap; gap: .4rem; margin: .7rem 0; }
 .presets button { font-size: .85rem; padding: .25rem .6rem; }
-.resources, .pair { display: grid; grid-template-columns: 1fr 8rem; gap: .4rem .8rem; align-items: center; }
+.pair { display: grid; grid-template-columns: 1fr 8rem; gap: .4rem .8rem; align-items: center; }
+.resources { display: grid; grid-template-columns: minmax(6rem, 1fr) repeat(3, 3.2rem) 3.6rem; gap: .35rem; align-items: center; }
+.resources .head { color: var(--soft); font-size: .8rem; text-align: center; }
+.resources .head.num { text-align: right; }
+.resources .wide { grid-column: span 3; }
+.resources .locked { grid-column: span 4; color: var(--soft); font-size: .85rem; }
+.resources input { appearance: textfield; text-align: center; }
+.resources input::-webkit-inner-spin-button { appearance: none; margin: 0; }
+.resources input::placeholder { font-size: .78rem; }
+.alts { margin-top: .7rem; }
+.alts summary { cursor: pointer; }
+.alt-list { max-height: 16rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; padding: .1rem .6rem .5rem; }
 .unit { display: flex; align-items: center; gap: .4rem; }
 .unit span { color: var(--soft); min-width: 1.8rem; }
 .go { position: sticky; bottom: 0; padding: .8rem 1rem; background: var(--panel); border-radius: 0 0 8px 8px; }

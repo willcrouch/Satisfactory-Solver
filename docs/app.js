@@ -1,12 +1,18 @@
 "use strict";
 
 const STORE = "satisfactory-solver";
-const PRESETS = {
-  "Starter T3": { "Iron Ore": 240, "Copper Ore": 120, "Limestone": 120, "Coal": 120 },
-  "Midgame T6": { "Iron Ore": 1200, "Copper Ore": 300, "Limestone": 600, "Coal": 600, "Crude Oil": 300 },
+// Per minute from one impure, normal and pure node, all at 250% clock speed:
+// Miner Mk.3, Oil Extractor and Resource Well Extractor
+const ORE_RATES = [300, 600, 1200];
+const OTHER_RATES = { "Crude Oil": [150, 300, 600], "Nitrogen Gas": [75, 150, 300] };
+const WATER_RATE = 120;   // one Water Extractor
+const PURITY = ["Impure", "Normal", "Pure"];
+const PRESETS = {         // nodes: [impure, normal, pure]
+  "Starter T3": { "Iron Ore": [1, 0, 0], "Copper Ore": [1, 0, 0], "Limestone": [1, 0, 0], "Coal": [1, 0, 0] },
+  "Midgame T6": { "Iron Ore": [0, 2, 0], "Copper Ore": [1, 0, 0], "Limestone": [0, 1, 0], "Coal": [0, 1, 0], "Crude Oil": [0, 1, 0] },
   "Endgame T9": {
-    "Iron Ore": 6000, "Copper Ore": 3000, "Limestone": 3000, "Coal": 3000, "Caterium Ore": 1200, "Raw Quartz": 1200,
-    "Sulfur": 1200, "Bauxite": 1200, "Uranium": 300, "SAM": 600, "Crude Oil": 1800, "Nitrogen Gas": 1200,
+    "Iron Ore": [0, 0, 5], "Copper Ore": [0, 1, 2], "Limestone": [0, 1, 2], "Coal": [0, 1, 2], "Caterium Ore": [0, 0, 1], "Raw Quartz": [0, 0, 1],
+    "Sulfur": [0, 0, 1], "Bauxite": [0, 0, 1], "Uranium": [1, 0, 0], "SAM": [0, 1, 0], "Crude Oil": [0, 0, 3], "Nitrogen Gas": [0, 0, 4],
   },
 };
 
@@ -23,7 +29,7 @@ const num = (x, digits = 1) =>
 // ---------------------------------------------------------------- state
 const state = Object.assign({
   tier: 4, goals: [{ item: "Motor", how: "amount", value: 10 }], minimize: "power",
-  limited: false, resources: {}, slack: 5, base: 0, peak: false, waste: false,
+  limited: false, nodes: {}, water: "", off: [], slack: 5, base: 0, peak: false, waste: false,
 }, load());
 let highs = null;     // the HiGHS solver, once loaded
 let data = null;      // game_data.json: recipes, generators, item tiers
@@ -74,6 +80,13 @@ function say(text, bad = false) {
 }
 
 // ---------------------------------------------------------------- controls
+const nodesOf = (name) => (Array.isArray(state.nodes[name]) ? state.nodes[name] : ["", "", ""]);
+const amountOf = (name) => {
+  const rates = OTHER_RATES[name] ?? ORE_RATES;
+  return nodesOf(name).reduce((total, count, k) => total + (Number(count) || 0) * rates[k], 0);
+};
+const alternates = () => data.recipes.filter((r) => r.is_alternate && r.tier_unlocked <= state.tier)
+  .map((r) => ({ id: r.recipe_id, name: r.name.replace(/ \(Alt\)$/, "") })).sort((a, b) => a.name.localeCompare(b.name));
 const itemsAtTier = () =>
   data.item_tiers.filter((i) => i.tier <= state.tier && !data.raw_resources.includes(i.item))
     .map((i) => i.item).sort((a, b) => a.localeCompare(b));
@@ -98,19 +111,64 @@ function render() {
   $("limited").disabled = max;
   $("resource-panel").hidden = !$("limited").checked;
   $("resource-hint").textContent = max
-    ? "Making as much as possible needs limits. Blank means none. Water is never limited; it only costs pump electricity."
-    : state.limited ? "Per minute. Blank means none. Water is never limited; it only costs pump electricity."
+    ? "Making as much as possible needs limits. Enter how many nodes you can use; blank means none."
+    : state.limited ? "Enter how many nodes you can use; blank means none."
       : "No limits: the answer tells you what you need.";
-  $("resources").replaceChildren(...capped.flatMap((name) => {
-    const locked = tierOf(name) > state.tier;
-    const input = el("input", { type: "number", min: 0, max: 1000000, step: "any", id: "r-" + name.replace(/\W/g, ""), value: state.resources[name] ?? "", disabled: locked, placeholder: locked ? `Tier ${tierOf(name)}` : "0" });
-    input.addEventListener("input", () => { state.resources[name] = input.value; changed(); });
-    return [el("label", { htmlFor: input.id, textContent: name }), input];
+  $("resources").replaceChildren(
+    el("span"), ...PURITY.map((p) => el("span", { className: "head", textContent: p })), el("span", { className: "head num", textContent: "Per min" }),
+    ...capped.flatMap(nodeRow), ...waterRow());
+  renderAlternates();
+}
+
+const lockedRow = (name) => [el("span", { textContent: name }), el("span", { className: "locked", textContent: "Unlocks at Tier " + tierOf(name) })];
+const countBox = (id, label, value, onInput) => {
+  const input = el("input", { type: "number", min: 0, max: 500, step: 1, id, ariaLabel: label, value });
+  input.addEventListener("input", () => { onInput(input.value); changed(); });
+  return input;
+};
+
+function nodeRow(name) {
+  if (tierOf(name) > state.tier) return lockedRow(name);
+  const total = el("output", { className: "num", textContent: num(amountOf(name), 0) });
+  return [el("span", { textContent: name }),
+    ...PURITY.map((purity, k) => countBox(`n-${name.replace(/\W/g, "")}-${k}`, `${name}, ${purity.toLowerCase()} nodes`, nodesOf(name)[k] || "", (value) => {
+      state.nodes[name] = nodesOf(name).map((old, j) => (j === k ? value : old));
+      total.textContent = num(amountOf(name), 0);
+    })), total];
+}
+
+function waterRow() {
+  const name = SatisfactorySolver.FREE_INPUT;
+  if (tierOf(name) > state.tier) return lockedRow(name);
+  const show = () => (state.water === "" ? "Any" : num(Number(state.water) * WATER_RATE, 0));
+  const total = el("output", { className: "num", textContent: show() });
+  const box = countBox("n-Water", "Water Extractors", state.water, (value) => { state.water = value; total.textContent = show(); });
+  box.placeholder = "Extractors (blank: no limit)";
+  box.className = "wide";
+  return [el("span", { textContent: name }), box, total];
+}
+
+function renderAlternates() {
+  const list = alternates();
+  const count = () => { $("alt-count").textContent = `${list.filter((r) => !state.off.includes(r.id)).length} of ${list.length} on`; };
+  $("alt-list").replaceChildren(...list.map((r) => {
+    const box = el("input", { type: "checkbox", checked: !state.off.includes(r.id) });
+    box.addEventListener("change", () => {
+      state.off = box.checked ? state.off.filter((id) => id !== r.id) : [...state.off, r.id];
+      count(); changed();
+    });
+    return el("label", { className: "check" }, box, r.name);
   }));
+  count();
 }
 
 function goalRow(g, index, items, maxRows) {
-  const item = el("select", { ariaLabel: "Item" }, ...items.map((name) => el("option", { value: name, textContent: name })));
+  const later = data.item_tiers.filter((i) => i.tier > state.tier && !data.raw_resources.includes(i.item))
+    .sort((a, b) => a.tier - b.tier || a.item.localeCompare(b.item));
+  const item = el("select", { ariaLabel: "Item" },
+    ...items.map((name) => el("option", { value: name, textContent: name })),
+    ...(later.length ? [el("optgroup", { label: "Needs a higher tier" },
+      ...later.map((i) => el("option", { value: i.item, textContent: `${i.item} (Tier ${i.tier})`, disabled: true })))] : []));
   item.value = g.item;
   item.addEventListener("change", () => { g.item = item.value; changed(); });
 
@@ -155,11 +213,20 @@ function setUp() {
 
   const preset = (name, amounts) => {
     const button = el("button", { type: "button", className: "quiet", textContent: name });
-    button.addEventListener("click", () => { state.resources = { ...amounts }; changed(); render(); });
+    button.addEventListener("click", () => { state.nodes = structuredClone(amounts); changed(); render(); });
     return button;
   };
   $("presets").append(...Object.entries(PRESETS).map(([name, amounts]) => preset(name, amounts)), preset("Clear all", {}));
 
+  $("alt-all").addEventListener("click", () => {
+    const shown = alternates().map((r) => r.id);
+    state.off = state.off.filter((id) => !shown.includes(id));
+    changed(); renderAlternates();
+  });
+  $("alt-none").addEventListener("click", () => {
+    state.off = [...new Set([...state.off, ...alternates().map((r) => r.id)])];
+    changed(); renderAlternates();
+  });
   $("controls").addEventListener("submit", (event) => { event.preventDefault(); solve(); });
   $("zoom-in").addEventListener("click", () => setZoom(zoom * 1.25));
   $("zoom-out").addEventListener("click", () => setZoom(zoom / 1.25));
@@ -189,13 +256,14 @@ function buildRequest() {
   }
   const request = {
     tier: state.tier, targets, maximize, minimize: state.minimize, resources: null, power_slack: Number(state.slack) / 100, base_power: Number(state.base),
-    allow_waste_storage: state.waste, use_peak_power: state.peak,
+    allow_waste_storage: state.waste, use_peak_power: state.peak, locked_recipes: state.off,
   };
   if (state.limited || maximizing()) {
     request.resources = Object.fromEntries(capped
-      .filter((name) => tierOf(name) <= state.tier && Number(state.resources[name]) > 0)
-      .map((name) => [name, Number(state.resources[name])]));
-    if (Object.keys(request.resources).length === 0) throw new Error("Enter at least one raw resource amount.");
+      .filter((name) => tierOf(name) <= state.tier && amountOf(name) > 0).map((name) => [name, amountOf(name)]));
+    if (Object.keys(request.resources).length === 0) throw new Error("Enter at least one node you can use.");
+    const water = SatisfactorySolver.FREE_INPUT;
+    if (state.water !== "" && tierOf(water) <= state.tier) request.resources[water] = Number(state.water) * WATER_RATE;
   }
   return request;
 }

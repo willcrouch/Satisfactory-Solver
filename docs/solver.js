@@ -3,7 +3,8 @@
 // Change one and change the other: api/tests/compare_page.R checks they agree.
 const SatisfactorySolver = (() => {
   const WASTE_ITEMS = ["Uranium Waste", "Plutonium Waste"];
-  const FREE_INPUT = "Water";   // never capped and not counted as an input: it only costs power
+  const FREE_INPUT = "Water";   // not counted as an input, and only capped when a cap is given
+  const CANNOT_MAKE = { status: "infeasible", share_possible: 0, message: "None of this can be made with these resources, power and recipes" };
   const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
   const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
   const MAX = 1e6;
@@ -29,7 +30,7 @@ const SatisfactorySolver = (() => {
       if (!known) throw new Error(`Unknown item: ${name}.`);
       if (known.tier > r.tier) throw new Error(`${name} needs Tier ${known.tier}.`);
     }
-    for (const [name, value] of Object.entries(r.resources ?? {})) amount(value, name);
+    for (const [name, value] of Object.entries(r.resources ?? {})) range(value, name, MAX);
     range(r.power_slack * 100, "Headroom", 1000);
     range(r.base_power, "Already on the grid", MAX);
     if (r.base_power === 0 && r.tier < Math.min(...data.generators.map((g) => g.tier_unlocked)))
@@ -39,13 +40,15 @@ const SatisfactorySolver = (() => {
   }
 
   // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs",
-  //          resources {raw: per minute} or null for no caps, power_slack, base_power,
-  //          allow_waste_storage, use_peak_power
+  //          resources {raw: per minute} or null for no caps (left out = 0, except Water,
+  //          which is then not capped), power_slack, base_power, allow_waste_storage,
+  //          use_peak_power, locked_recipes [ids not unlocked yet]
   function solve(highs, data, request) {
     check(data, request);
     const { tier, targets, maximize, minimize, resources, power_slack: slack, base_power: base } = request;
 
-    const recs = data.recipes.filter((r) => r.tier_unlocked <= tier)
+    const locked = new Set(request.locked_recipes);
+    const recs = data.recipes.filter((r) => r.tier_unlocked <= tier && !locked.has(r.recipe_id))
       .map((r, k) => ({ ...r, v: "x" + k, mw: request.use_peak_power ? r.power_mw_peak : r.power_mw }));
     const gens = data.generators.filter((g) => g.tier_unlocked <= tier).map((g, k) => ({ ...g, v: "g" + k }));
     const recById = new Map(recs.map((r) => [r.recipe_id, r]));
@@ -58,6 +61,7 @@ const SatisfactorySolver = (() => {
     ];
     const items = [...new Set(io.map((l) => l.item))].sort();
     const y = new Map(items.map((item, k) => [item, "y" + k]));   // net output per item
+    if (![...Object.keys(targets), ...Object.keys(maximize)].every((item) => y.has(item))) return CANNOT_MAKE;
     const extraction = io.filter((l) => l.of.is_extraction);
     const inputs = extraction.filter((l) => l.item !== FREE_INPUT);
 
@@ -65,7 +69,7 @@ const SatisfactorySolver = (() => {
     const rows = items.map((item, k) =>
       `m${k}: ${terms([...io.filter((l) => l.item === item).map((l) => [l.rate, l.of.v]), [-1, y.get(item)]])} = 0`);
     // Raw resource caps: extraction only, so Converter-made ore is not capped
-    if (resources) inputs.forEach((l, k) => rows.push(`c${k}: ${terms([[l.rate, l.of.v]])} <= ${resources[l.item] ?? 0}`));
+    if (resources) (FREE_INPUT in resources ? extraction : inputs).forEach((l, k) => rows.push(`c${k}: ${terms([[l.rate, l.of.v]])} <= ${resources[l.item] ?? 0}`));
     // Targets: net output >= share * amount
     Object.entries(targets).forEach(([item, amount], k) => rows.push(`t${k}: ${terms([[1, y.get(item)], [-amount, "share"]])} >= 0`));
     // Power: generated + base >= (1 + slack) * consumed
@@ -99,7 +103,7 @@ const SatisfactorySolver = (() => {
         message: share > 0
           ? `Your resources and power only cover ${(100 * share).toFixed(1)}% of the target: ` +
             Object.entries(targets).map(([item, amount]) => `${item} ${(amount * share).toFixed(1)}/min`).join(", ")
-          : "None of the target can be made with these resources and power",
+          : CANNOT_MAKE.message,
       };
     }
 
@@ -113,6 +117,7 @@ const SatisfactorySolver = (() => {
     const outputs = items.map((item) => ({ item, rate_per_min: value(y.get(item)) }))
       .filter((o) => o.rate_per_min > ACTIVE_TOL)
       .sort((a, b) => asked(b.item) - asked(a.item) || b.rate_per_min - a.rate_per_min);
+    if (Object.keys(targets).length === 0 && !outputs.some((o) => asked(o.item))) return CANNOT_MAKE;
 
     return {
       status: "optimal",

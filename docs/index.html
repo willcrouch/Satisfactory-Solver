@@ -24,7 +24,16 @@
       <section>
         <label class="heading" for="tier">What you have unlocked</label>
         <select id="tier"></select>
-        <p class="hint">Buildings and recipes above this tier are left out. Every alternate recipe within it counts as found.</p>
+        <p class="hint">Buildings and recipes above this tier are left out.</p>
+        <details class="alts">
+          <summary>Alternate recipes: <span id="alt-count"></span></summary>
+          <p class="hint">Untick the ones you have not unlocked yet.</p>
+          <div class="presets">
+            <button type="button" class="quiet" id="alt-all">All</button>
+            <button type="button" class="quiet" id="alt-none">None</button>
+          </div>
+          <div class="alt-list" id="alt-list"></div>
+        </details>
       </section>
 
       <section>
@@ -46,6 +55,7 @@
         <div id="resource-panel" hidden>
           <div class="presets" id="presets"></div>
           <div class="resources" id="resources"></div>
+          <p class="hint">Per impure / normal / pure node: ore 300 / 600 / 1,200, oil 150 / 300 / 600, nitrogen 75 / 150 / 300. A Water Extractor gives 120.</p>
         </div>
       </section>
 

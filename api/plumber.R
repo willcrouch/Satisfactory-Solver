@@ -16,7 +16,7 @@ register_parser("raw_body", function(...) function(value, ...) NULL, regex = ".*
 ALLOWED_ORIGINS <- trimws(strsplit(Sys.getenv("CORS_ORIGIN", "https://willcrouch.github.io"), ",")[[1]])
 
 GAME_DATA <- readRDS("data/game_data.rds")
-CAPPED_RESOURCES <- setdiff(GAME_DATA$raw_resources, FREE_INPUT)
+ALTERNATES <- GAME_DATA$recipes$recipe_id[GAME_DATA$recipes$is_alternate]
 
 # Stops with a readable message, which /solve returns as a 400
 read_number <- function(body, field, default, lo, hi) {
@@ -67,13 +67,15 @@ read_solve_request <- function(text) {
     stop('minimize must be "power" or "inputs"', call. = FALSE)
   }
 
-  if ("Water" %in% names(body[["resources"]]))
-    stop("Water has no cap, so leave it out of resources", call. = FALSE)
-  resources <- read_amounts(body, "resources", CAPPED_RESOURCES)
+  resources <- read_amounts(body, "resources", GAME_DATA$raw_resources)
   if (length(resources) == 0) {
     if (length(maximize) > 0) stop("Maximizing needs at least one resource amount", call. = FALSE)
     resources <- NULL   # targets only: no caps, the answer is what they need
   }
+
+  locked <- body[["locked_recipes"]]
+  if (!is.null(locked) && (!is.list(locked) || !all(vapply(locked, function(x) is.character(x) && x %in% ALTERNATES, logical(1)))))
+    stop("locked_recipes must be a list of alternate recipe ids", call. = FALSE)
 
   list(
     tier                = tier,
@@ -84,7 +86,8 @@ read_solve_request <- function(text) {
     power_slack         = read_number(body, "power_slack", 0.05, 0, 10),
     base_power          = base_power,
     allow_waste_storage = isTRUE(body[["allow_waste_storage"]]),
-    use_peak_power      = isTRUE(body[["use_peak_power"]])
+    use_peak_power      = isTRUE(body[["use_peak_power"]]),
+    locked_recipes      = unlist(locked)
   )
 }
 
@@ -118,7 +121,7 @@ function() {
 #* @serializer unboxedJSON
 function() {
   list(
-    raw_resources = CAPPED_RESOURCES,
+    raw_resources = GAME_DATA$raw_resources,
     items         = GAME_DATA$item_tiers,
     recipe_count  = nrow(GAME_DATA$recipes),
     alt_count     = sum(GAME_DATA$recipes$is_alternate)
