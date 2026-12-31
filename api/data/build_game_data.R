@@ -203,20 +203,49 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
   recipes_df   <- bind_rows(rec_rows)
   recipe_io_df <- bind_rows(io_rows)
 
-  # --- 6. Add All 13 Raw Resource Extractors ---
-  # One recipe per kind of node, so the machine count is the number of nodes used.
-  # Every tier counts on Miner Mk.3. Ore, oil and nitrogen run at 250% clock speed, where a machine draws
-  # 2.5^1.321929 times its normal power (Miner Mk.3 45 MW, Oil Extractor 40 MW).
+  # --- 6. Miners, Belts and Pipes: speeds and unlock tiers from the game file ---
+  num     <- function(x, field) vapply(x, function(b) as.numeric(b[[field]]), numeric(1))
+  read_builds <- function(native, class_pattern) {
+    x   <- Filter(function(b) grepl(class_pattern, b$ClassName), extract_classes(docs, native))
+    cls <- vapply(x, `[[`, "", "ClassName")
+    x[order(unlist(recipe_tier_map[sub("^Build_", "Recipe_", cls)]))]
+  }
+  about <- function(x) tibble(
+    name          = vapply(x, `[[`, "", "mDisplayName"),
+    mark          = tolower(str_extract(vapply(x, `[[`, "", "ClassName"), "Mk\\d")),
+    tier_unlocked = unname(unlist(recipe_tier_map[sub("^Build_", "Recipe_", vapply(x, `[[`, "", "ClassName"))]))
+  )
+  belts  <- read_builds("FGBuildableConveyorBelt'", "^Build_ConveyorBeltMk\\d_C$")
+  pipes  <- read_builds("FGBuildablePipeline'", "^Build_Pipeline(MK\\d)?_C$")
+  miners <- read_builds("FGBuildableResourceExtractor'", "^Build_MinerMk\\d_C$")
+  lines_df <- bind_rows(
+    about(belts) %>% mutate(kind = "belt", rate_per_min = num(belts, "mSpeed") / 2),        # items a minute
+    about(pipes) %>% mutate(kind = "pipe", rate_per_min = num(pipes, "mFlowLimit") * 60)    # cubic metres a minute
+  ) %>% select(kind, name, tier_unlocked, rate_per_min)
+  stopifnot(nrow(lines_df) == 8, length(miners) == 3)
+
+  # --- 6b. Add All 13 Raw Resource Extractors ---
+  # One recipe per kind of node, so the machine count is the number of nodes used. Ore has a set for each
+  # miner, and a tier uses only the best one (tier_last). Rates are what the extractor digs: the solver
+  # holds them to what one belt or pipe of the tier carries.
+  # Ore, oil and nitrogen run at 250% clock speed, where a machine draws 2.5^1.321929 times its normal
+  # power (Oil Extractor 40 MW).
   # Well extractors draw nothing themselves. Their well's pressurizer (150 MW) is spread over what
   # the map's wells give at 250%: 12,000/min from 6 nitrogen wells, 2,700/min from 3 oil wells
   # (satisfactory.wiki.gg/wiki/Resource_Well). Water Extractors run at 100%.
   at_250  <- 2.5^1.321929
   well_mw <- 150 * at_250 * c("Nitrogen Gas" = 6 / 12000, "Crude Oil" = 3 / 2700)   # per unit a minute
+  miner_nodes <- about(miners) %>%
+    mutate(
+      tier_last = lead(tier_unlocked, default = 10) - 1,
+      normal    = 2.5 * 60 / num(miners, "mExtractCycleTime") * num(miners, "mItemsPerCycle"),
+      power_mw  = num(miners, "mPowerConsumption") * at_250
+    ) %>%
+    cross_join(tibble(node = c("impure", "normal", "pure"), richness = c(0.5, 1, 2))) %>%
+    transmute(kind = "Miner", building = name, mark, node, rate_per_min = normal * richness, power_mw,
+              tier_from = tier_unlocked, tier_last)
   extractors <- tribble(
-    ~building,         ~node,         ~rate_per_min, ~power_mw,
-    "Miner Mk.3",           "impure",      300,           45 * at_250,
-    "Miner Mk.3",           "normal",      600,           45 * at_250,
-    "Miner Mk.3",           "pure",        1200,          45 * at_250,
+    ~kind,             ~node,         ~rate_per_min, ~power_mw,
     "Oil Extractor",   "impure",      150,           40 * at_250,
     "Oil Extractor",   "normal",      300,           40 * at_250,
     "Oil Extractor",   "pure",        600,           40 * at_250,
@@ -224,42 +253,44 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
     "Well Extractor",  "normal",      150,           NA,
     "Well Extractor",  "pure",        300,           NA,
     "Water Extractor", NA_character_, 120,           20
-  )
+  ) %>% mutate(building = kind, mark = NA_character_, tier_from = 0, tier_last = 9)
   raw_spec <- tribble(
-    ~id,             ~item,          ~building,         ~tier_unlocked,
-    "ext_iron",      "Iron Ore",     "Miner Mk.3",           0,
-    "ext_copper",    "Copper Ore",   "Miner Mk.3",           0,
-    "ext_limestone", "Limestone",    "Miner Mk.3",           0,
-    "ext_coal",      "Coal",         "Miner Mk.3",           3,
-    "ext_caterium",  "Caterium Ore", "Miner Mk.3",           1,
-    "ext_quartz",    "Raw Quartz",   "Miner Mk.3",           1,
-    "ext_sulfur",    "Sulfur",       "Miner Mk.3",           3,
-    "ext_bauxite",   "Bauxite",      "Miner Mk.3",           7,
-    "ext_uranium",   "Uranium",      "Miner Mk.3",           8,
-    "ext_sam",       "SAM",          "Miner Mk.3",           1,
+    ~id,             ~item,          ~kind,             ~tier_unlocked,
+    "ext_iron",      "Iron Ore",     "Miner",           0,
+    "ext_copper",    "Copper Ore",   "Miner",           0,
+    "ext_limestone", "Limestone",    "Miner",           0,
+    "ext_coal",      "Coal",         "Miner",           3,
+    "ext_caterium",  "Caterium Ore", "Miner",           1,
+    "ext_quartz",    "Raw Quartz",   "Miner",           1,
+    "ext_sulfur",    "Sulfur",       "Miner",           3,
+    "ext_bauxite",   "Bauxite",      "Miner",           7,
+    "ext_uranium",   "Uranium",      "Miner",           8,
+    "ext_sam",       "SAM",          "Miner",           1,
     "ext_water",     "Water",        "Water Extractor", 3,
     "ext_oil",       "Crude Oil",    "Oil Extractor",   5,
     "ext_oilwell",   "Crude Oil",    "Well Extractor",  8,
     "ext_nitrogen",  "Nitrogen Gas", "Well Extractor",  8
   )
   ext_spec <- raw_spec %>%
-    left_join(extractors, by = "building", relationship = "many-to-many") %>%
+    left_join(bind_rows(miner_nodes, extractors), by = "kind", relationship = "many-to-many") %>%
+    mutate(tier_unlocked = pmax(tier_unlocked, tier_from)) %>%
+    filter(tier_unlocked <= tier_last) %>%
     mutate(
-      recipe_id = ifelse(is.na(node), id, paste(id, node, sep = "_")),
-      power_mw  = ifelse(building == "Well Extractor", rate_per_min * well_mw[item], power_mw),
+      recipe_id = paste0(id, ifelse(is.na(node), "", paste0("_", node)), ifelse(is.na(mark), "", paste0("_", mark))),
+      power_mw  = ifelse(kind == "Well Extractor", rate_per_min * well_mw[item], power_mw),
       name      = ifelse(is.na(node), item, sprintf("%s, %s %s", item, node, ifelse(id == "ext_oilwell", "well", "node"))),
       node      = ifelse(id == "ext_oilwell", paste(node, "well"), node)   # counted apart from oil nodes
     )
 
   ext_recipes <- ext_spec %>%
     transmute(
-      recipe_id, name, building, tier_unlocked,
+      recipe_id, name, building, tier_unlocked, tier_last,
       is_alternate = FALSE, is_extraction = TRUE,
       power_mw, power_mw_peak = power_mw, node
     )
   ext_io <- ext_spec %>% select(recipe_id, item, rate_per_min)
 
-  recipes_df   <- bind_rows(ext_recipes, recipes_df)
+  recipes_df   <- bind_rows(ext_recipes, mutate(recipes_df, tier_last = 9))
   recipe_io_df <- bind_rows(ext_io, recipe_io_df)
 
   # --- 7. All Automated Power Generators (Satisfactory 1.0+ Rates) ---
@@ -363,6 +394,7 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
   recipes_df   <- recipes_df %>% filter(tier_unlocked <= 9)
   recipe_io_df <- recipe_io_df %>% filter(recipe_id %in% recipes_df$recipe_id)
 
+  fluids <- items_df$item_name[items_df$form %in% c("RF_LIQUID", "RF_GAS")]
   game_data <- list(
     recipes      = as.data.frame(recipes_df),
     recipe_io    = as.data.frame(recipe_io_df),
@@ -372,7 +404,8 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
       item = names(item_tier[item_tier <= 9]),
       tier = unname(item_tier[item_tier <= 9]),
       stringsAsFactors = FALSE
-    ) %>% arrange(tier, item),
+    ) %>% mutate(fluid = item %in% fluids) %>% arrange(tier, item),
+    lines        = as.data.frame(lines_df),
     raw_resources = unique(raw_spec$item)
   )
 

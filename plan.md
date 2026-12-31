@@ -7,6 +7,7 @@ Build a decoupled web application for planning optimal Satisfactory 1.0+ product
 2. **Resource Constraints:** Allow a limit on impure, normal and pure nodes for each raw resource, or no limits when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
    * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
    * **2b. Most electricity:** From the nodes of one area, the most electricity left for the grid after the area's own machines are paid for.
+   * **2c. Miners, belts and pipes:** Set by the tier. A machine moves each item over one belt or pipe, so it gives no more than the best one unlocked can carry. Miners and other extractors always run at 250%.
 3. **Alternate Recipes:** All alternate recipes count as available once their building and input items are reachable at or below the selected tier, except the ones the user unticks.
 4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
    * **4a. Configurable Power Slack:** Enforce a user-defined headroom buffer (default `5%`, i.e., `1.05x` total consumed MW).
@@ -56,33 +57,44 @@ Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `ap
    * `power_mw = mVariablePowerConsumptionConstant + 0.5 * mVariablePowerConsumptionFactor` (average)
    * `power_mw_peak = mVariablePowerConsumptionConstant + mVariablePowerConsumptionFactor` (peak)
    * Note: Coffee Stain's JSON key for cycle time is spelled `mManufactoringDuration` (with an `o`).
-5. **Raw Resource Extraction Table (13 Resources):** Append synthetic extraction recipes (`is_extraction = TRUE`, zero inputs), one per kind of node, so that one machine is one node and extractor power is automatically budgeted. Ore, oil and nitrogen run at 250% clock speed, where a machine draws `2.5^1.321929` times its normal power:
+5. **Raw Resource Extraction Table (13 Resources):** Append synthetic extraction recipes (`is_extraction = TRUE`, zero inputs), one per kind of node, so that one machine is one node and extractor power is automatically budgeted. Ore has a set for each miner, and a tier uses only the best one (`tier_last`). Ore, oil and nitrogen run at 250% clock speed, where a machine draws `2.5^1.321929` times its normal power. Before the belt or pipe limit (next rule):
 
    | Extractor | Impure / normal / pure per min | MW each |
    |---|---|---|
-   | Miner Mk.3 (counted on at every tier) | 300 / 600 / 1200 | 151.1 |
+   | Miner Mk.1 (T0–3) | 75 / 150 / 300 | 16.8 |
+   | Miner Mk.2 (T4–7) | 150 / 300 / 600 | 50.4 |
+   | Miner Mk.3 (T8–9) | 300 / 600 / 1200 | 151.1 |
    | Oil Extractor | 150 / 300 / 600 | 134.3 |
    | Resource Well Extractor (Nitrogen Gas, and Crude Oil wells from T8) | 75 / 150 / 300 | nitrogen 18.9 / 37.8 / 75.5, oil 42.0 / 83.9 / 167.9: the map's pressurizers (503.7 MW each) spread over what their wells give |
    | Water Extractor (100%) | 120 | 20 |
 
    * Resources unlock at: Iron Ore, Copper Ore, Limestone (T0), Caterium Ore, Raw Quartz, SAM (T1), Coal, Sulfur, Water (T3), Crude Oil (T5), Bauxite (T7), Uranium, Nitrogen Gas (T8).
-6. **Generator Profiles (Satisfactory 1.0+ Rates):**
+6. **Belts and Pipes (`lines`):** Speeds and unlock tiers come from the game file.
+
+   | | T0 | T2 | T3 | T4 | T5 | T6 | T7 | T9 |
+   |---|---|---|---|---|---|---|---|---|
+   | Best belt, items per min | 60 | 120 | 120 | 270 | 480 | 480 | 780 | 1200 |
+   | Best pipe, m³ per min | – | – | 300 | 300 | 300 | 600 | 600 | 600 |
+
+   So an impure / normal / pure ore node gives 60 / 60 / 60 (T0–1), 75 / 120 / 120 (T2–3), 150 / 270 / 270 (T4), 150 / 300 / 480 (T5–6), 150 / 300 / 600 (T7), 300 / 600 / 780 (T8) and 300 / 600 / 1200 (T9). A pure oil node gives 300 at T5 and 600 from T6.
+7. **Generator Profiles (Satisfactory 1.0+ Rates):**
    * **Coal Generator (75 MW, 45/m Water):** Coal (15/m, T3), Compacted Coal (50/7/m, T3), Petroleum Coke (25/m, T5).
    * **Fuel Generator (250 MW):** Fuel (20/m, T5), Turbofuel (7.5/m, T5), Rocket Fuel (25/6/m, T8), Ionized Fuel (3/m, T9).
    * **Nuclear Power Plant (2500 MW, 240/m Water):** Uranium Fuel Rod (0.2/m -> +10/m Uranium Waste, T8), Plutonium Fuel Rod (0.1/m -> +1/m Plutonium Waste, T8), Ficsonium Fuel Rod (1/m -> 0 waste, T9).
    * **Geothermal Generator (one per geyser, no fuel):** 100 / 200 / 400 MW on average for an impure / normal / pure geyser, swinging from half to one and a half times that (`power_mw_low` is the half). MAM research that costs Motors, so T4 at the earliest. Only counted when geysers are given.
-7. **Fixed-Point Tier Propagation:** Alternate and MAM recipes lack direct milestone tiers in `FGSchematic`. Seed raw extracted resources with their unlock tiers, then iteratively relax:
+8. **Fixed-Point Tier Propagation:** Alternate and MAM recipes lack direct milestone tiers in `FGSchematic`. Seed raw extracted resources with their unlock tiers, then iteratively relax:
    * Generators take part in this step, because nuclear waste is made only by them.
    * $\text{tier}(\text{item}) = \min_{r \text{ producing item}} \max(\text{base\_tier}(r), \max_{k \in \text{inputs}(r)} \text{tier}(k))$
    * Stamp each recipe with its effective reachable tier and drop unreachable items (e.g., leaves, alien remains).
 
 ### Output Schema (`game_data.rds`)
 A named list containing:
-* `recipes`: `recipe_id, name, building, tier_unlocked, is_alternate, is_extraction, power_mw, power_mw_peak`
+* `recipes`: `recipe_id, name, building, tier_unlocked, tier_last, is_alternate, is_extraction, power_mw, power_mw_peak, node`
 * `recipe_io`: `recipe_id, item, rate_per_min` (negative = input, positive = output)
 * `generators`: `gen_id, name, tier_unlocked, power_mw, power_mw_low, node` (the last only for geysers)
 * `generator_io`: `gen_id, item, rate_per_min` (negative = fuel/water, positive = nuclear waste)
-* `item_tiers`: `item, tier` (all producible items with minimum unlock tier)
+* `item_tiers`: `item, tier, fluid` (all producible items with minimum unlock tier)
+* `lines`: `kind, name, tier_unlocked, rate_per_min` (belts and pipes)
 * `raw_resources`: character vector of the 13 raw resource display names
 
 ---
@@ -94,7 +106,11 @@ A named list containing:
 *(HiGHS is preferred over GLPK for numerical stability across wide Satisfactory scales like 0.5 Nuclear Pasta/min vs. 1,200 Water/min.)*
 
 ### Mathematical Model (Continuous LP)
-Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` for `power_mw_peak` (and geothermal for its lowest output) if `use_peak_power == TRUE`.
+Filter `recipes` and `generators` to `tier_unlocked <= tier` (and `tier <= tier_last`, which drops the older miners).
+
+Then hold each recipe to its belts and pipes (`at_tier()`): with $c$ the best belt or pipe for an item, its speed is $s_r = \min(1, \min_i c_i / |\text{IO}_{i,r}|)$. Its flows are multiplied by $s_r$. Miners and other extractors stay at 250% and keep their full power; any other machine is slowed down, so its power is multiplied by $s_r^{1.321929}$ and $x_r$ counts machines at that speed. This changes miners and pure oil nodes, and six alternates at T0–3 whose screws, wire or ingots outrun the belt.
+
+Swap `power_mw` for `power_mw_peak` (and geothermal for its lowest output) if `use_peak_power == TRUE`.
 
 * **Decision Variables** (all $\ge 0$):
   * $x_r$: Clock-adjusted machine count for recipe $r$ (fractional values = underclocking).
@@ -126,7 +142,7 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
    * Generators: `G_<id>(["<Name><br/><machines>x (+<MW> MW)"])`
    * Outputs: `OUT_<id>[["Output: <Item><br/><rate>/min"]]`
 3. For each active item, allocate producer flows proportionally across consumers (`recipe inputs + generator inputs + net outputs`) and emit:
-   * Edge objects: `{ from, to, item, rate }`
+   * Edge objects: `{ from, to, item, rate, lines, line }`, where `lines` is the least number of belts or pipes that carry it. The label says so when it is more than one.
    * Mermaid edges: `SRC -->|"100.0/m Iron Ingot"| DST`
 4. **Electricity Path:** Generators are solid green, and every node and arrow whose flow ends up in a generator is outlined green. Nodes and edges carry `power: true` for the same.
 5. **Enhancement for Large Graphs:** If an item has $\ge 3$ active producers AND $\ge 3$ active consumers, optionally route it through a lightweight virtual pool node (`POOL_<item>`) to reduce visual edge crossings.
@@ -144,7 +160,7 @@ The API has no login, so it treats every caller as a stranger: requests over 20 
 ### Endpoints
 
 #### `GET /health`
-Returns `{ "status": "ok", "recipes_loaded": 296 }`.
+Returns `{ "status": "ok", "recipes_loaded": 347 }`.
 
 #### `GET /metadata`
 Returns raw resource names and producible items with minimum unlock tier so the frontend dynamically filters dropdowns when the Tier changes:
@@ -152,7 +168,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 {
   "raw_resources": ["Iron Ore", "Copper Ore", "..."],
   "items": [{ "item": "Iron Ingot", "tier": 0 }, { "item": "Heavy Modular Frame", "tier": 5 }],
-  "recipe_count": 296,
+  "recipe_count": 347,
   "alt_count": 109
 }
 ```
@@ -204,7 +220,8 @@ Returns raw resource names and producible items with minimum unlock tier so the 
       "building": "Assembler",
       "is_alternate": true,
       "machines": 7.12,
-      "mw_used": 106.88
+      "mw_used": 106.88,
+      "limited_by": null
     }
   ],
   "generators": [
@@ -235,27 +252,27 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).
    * When nothing is maximized: use the least electricity, or the least raw inputs.
 4. **Available Resources Panel:**
-   * Each row shows its total per minute from the extraction table above. Water is a number of Water Extractors; blank means no limit.
+   * Each row shows its total per minute at the chosen tier, from the extraction and belt tables above. Water is a number of Water Extractors; blank means no limit.
    * "Use every node on the map" fills all rows with the map's own counts and gives the user's numbers back when switched off. Crude Oil has two rows, nodes and wells.
    * A "limit what I can use" switch, then one row per resource with the number of impure, normal and pure nodes, plus
 5. **Results Dashboard:**
    * **Power KPI Cards:** Consumed MW, Required MW (with slack), Generated MW (incl. base), Net Headroom MW.
    * **Process Map Panel:** Renders `response.mermaid` using `mermaid.render()` inside a scrollable/zoomable SVG container, plus a `"Copy Mermaid"` button and `"Toggle Raw Text Flow"` view (plain-text edge list for fast reading).
-   * **Machines & Generators Tables:** Sortable tables showing recipe name (with an `ALT` badge for alternates), building type, exact machine count, rounded-up building count (`Math.ceil`), and MW draw.
+   * **Machines & Generators Tables:** Sortable tables showing recipe name (with an `ALT` badge for alternates), building type, exact machine count, rounded-up building count (`Math.ceil`), and MW draw. A `BELT LIMIT` or `PIPE LIMIT` badge marks machines that could give more than their belt or pipe takes.
 
 ---
 
 ## 7. Phase 5 — Verification & Deployment Checklist
 
 ### Backend Smoke Tests
-1. Run `Rscript api/data/build_game_data.R` and verify 296 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
+1. Run `Rscript api/data/build_game_data.R` and verify 347 recipes (109 alternates; 91 are extractors) and 8 belts and pipes load cleanly into `api/data/game_data.rds`.
 2. Start `plumber.R` and verify:
    * `GET /health` returns `status: "ok"`.
    * `GET /metadata` returns 13 raw resources and tier-sorted items.
    * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (14.55/min through `Stitched Iron Plate (Alt)`, better than 11.19/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
    * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
    * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms nothing the AWESOME Sink refuses is left over.
-   * **Most electricity:** one normal Coal node at Tier 3 leaves 2,548.9 MW (40 generators, less a miner and 15 Water Extractors); one normal Crude Oil node at Tier 5 without alternates leaves 2,215.7 MW.
+   * **Most electricity:** one normal Coal node at Tier 3 leaves 523.2 MW (8 generators on one belt of 120, less a Miner Mk.1 at 250% and 3 Water Extractors) and at Tier 8, without alternates, 2,548.9 MW; one normal Crude Oil node at Tier 5 without alternates leaves 2,215.7 MW.
    * Tests A–C and the goals run with `Rscript api/tests/smoke_tests.R`.
 
 ### Deployment

@@ -51,6 +51,13 @@ for (t in 3:9) {
   }
 }
 
+# Miners, belts and pipes differ by tier: pure nodes press hardest against them
+for (t in 0:9) {
+  for (item in c("Iron Plate", "Wire", if (t >= 2) "Reinforced Iron Plate")) add(t, maximize = one(item, 1), resources = caps(t, c(1, 1, 2)))
+  add(t, one("Iron Rod", 500), minimize = if (t %% 2) "power" else "inputs", base = 500)
+  if (t >= 3) power(t, caps(t, c(0, 0, 3)))
+}
+
 # Every node on the map (oil: nodes, then wells)
 map <- list("Iron Ore" = c(39, 42, 46), "Copper Ore" = c(13, 29, 13), "Limestone" = c(15, 50, 29), "Coal" = c(15, 31, 16),
             "Caterium Ore" = c(0, 9, 8), "Raw Quartz" = c(3, 7, 7), "Sulfur" = c(6, 5, 5), "Bauxite" = c(5, 6, 6),
@@ -83,7 +90,13 @@ expected <- lapply(cases, function(case) {
 named <- function(x) if (length(x) == 0) setNames(list(), character(0)) else x   # {} rather than []
 cases <- lapply(cases, function(case) { case$targets <- named(case$targets); case$maximize <- named(case$maximize); case })
 
+# And the recipes themselves, as every tier runs them
+tiers <- lapply(0:9, function(t) {
+  h <- at_tier(gd, t)
+  list(recipes = h$recipes[, c("recipe_id", "speed", "power_mw", "power_mw_peak")], flows = h$recipe_io, belt = h$carries[["belt"]], pipe = h$carries[["pipe"]])
+})
+
 file <- tempfile(fileext = ".json")
-write(jsonlite::toJSON(list(cases = cases, expected = expected), auto_unbox = TRUE, digits = NA, null = "null"), file)
+write(jsonlite::toJSON(list(cases = cases, expected = expected, tiers = tiers), auto_unbox = TRUE, digits = NA, null = "null"), file)
 status <- system2("node", shQuote(c(file.path(api, "tests", "compare_page.cjs"), file)))
 if (status != 0 && !interactive()) quit(status = 1)

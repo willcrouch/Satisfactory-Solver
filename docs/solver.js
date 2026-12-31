@@ -12,11 +12,39 @@ const SatisfactorySolver = (() => {
   const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
   const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
   const MAX = 1e6;
+  const POWER_EXPONENT = 1.321929;   // at half speed a machine draws 0.5 ^ this of its power
 
   const round = (x, digits) => Number(x.toFixed(digits));
   const sum = (list) => list.reduce((a, b) => a + b, 0);
   const terms = (pairs) => pairs.filter(([c]) => c !== 0)
     .map(([c, name]) => `${c < 0 ? "-" : "+"} ${Math.abs(c)} ${name}`).join("\n  ");
+
+  // What there is at a tier: its recipes and flows, and the best belt and pipe. A machine moves each
+  // item over one belt or pipe, so it gives no more than that line can carry. Miners and pumps stay at
+  // 250% and draw all of its power even then; other machines are slowed down and draw less.
+  function atTier(data, tier) {
+    const best = (kind) => data.lines.filter((l) => l.kind === kind && l.tier_unlocked <= tier)
+      .reduce((a, b) => (b.rate_per_min > a.rate_per_min ? b : a), { kind, name: "", rate_per_min: 0 });
+    const belt = best("belt"), pipe = best("pipe");
+    const fluids = new Set(data.item_tiers.filter((i) => i.fluid).map((i) => i.item));
+    const lineOf = (item) => (fluids.has(item) ? pipe : belt);
+
+    const byId = new Map(data.recipes.filter((r) => r.tier_unlocked <= tier && r.tier_last >= tier)
+      .map((r) => [r.recipe_id, { ...r, speed: 1, limited_by: null }]));
+    const io = data.recipe_io.filter((l) => byId.has(l.recipe_id));
+    for (const l of io) {
+      const r = byId.get(l.recipe_id), line = lineOf(l.item), speed = line.rate_per_min / Math.abs(l.rate_per_min);
+      if (speed < r.speed) Object.assign(r, { speed, limited_by: line.kind });
+    }
+    return {
+      belt, pipe, lineOf,
+      recipes: [...byId.values()].map((r) => {
+        const draw = r.is_extraction ? 1 : r.speed ** POWER_EXPONENT;
+        return { ...r, power_mw: r.power_mw * draw, power_mw_peak: r.power_mw_peak * draw };
+      }),
+      recipe_io: io.map((l) => ({ ...l, rate_per_min: l.rate_per_min * byId.get(l.recipe_id).speed })),
+    };
+  }
 
   // Throws an Error with a readable message when the request makes no sense
   function check(data, r) {
@@ -59,7 +87,8 @@ const SatisfactorySolver = (() => {
     const { tier, targets, maximize, minimize, resources, power_slack: slack, base_power: base } = request;
 
     const locked = new Set(request.locked_recipes);
-    const recs = data.recipes.filter((r) => r.tier_unlocked <= tier && !locked.has(r.recipe_id))
+    const here = atTier(data, tier);
+    const recs = here.recipes.filter((r) => !locked.has(r.recipe_id))
       .map((r, k) => ({ ...r, v: "x" + k, mw: request.use_peak_power ? r.power_mw_peak : r.power_mw }));
     const geysers = (g) => request.geysers?.[NODES.indexOf(g.node)] ?? 0;
     const gens = data.generators.filter((g) => g.tier_unlocked <= tier && (!g.node || geysers(g) > 0))
@@ -69,7 +98,7 @@ const SatisfactorySolver = (() => {
 
     // One line per recipe or generator and item: who makes or uses how much
     const io = [
-      ...data.recipe_io.filter((l) => recById.has(l.recipe_id)).map((l) => ({ of: recById.get(l.recipe_id), item: l.item, rate: l.rate_per_min })),
+      ...here.recipe_io.filter((l) => recById.has(l.recipe_id)).map((l) => ({ of: recById.get(l.recipe_id), item: l.item, rate: l.rate_per_min })),
       ...data.generator_io.filter((l) => genById.has(l.gen_id)).map((l) => ({ of: genById.get(l.gen_id), item: l.item, rate: l.rate_per_min })),
     ];
     const items = [...new Set(io.map((l) => l.item))].sort();
@@ -157,17 +186,18 @@ const SatisfactorySolver = (() => {
       outputs: outputs.map((o) => ({ ...o, rate_per_min: round(o.rate_per_min, 4) })),
       machines: activeRecs.map((r) => ({
         recipe_id: r.recipe_id, name: r.name, building: r.building, is_alternate: r.is_alternate,
-        machines: round(r.count, 4), mw_used: round(r.count * r.mw, 2),
+        machines: round(r.count, 4), mw_used: round(r.count * r.mw, 2), limited_by: r.limited_by,
       })),
       generators: activeGens.map((g) => ({ gen_id: g.gen_id, name: g.name, machines: round(g.count, 4), mw_generated: round(g.count * g.power_mw, 2) })),
-      ...processGraph(activeRecs, activeGens, outputs, io),
+      ...processGraph(activeRecs, activeGens, outputs, io, here.lineOf),
     };
   }
 
   // Nodes, edges and a Mermaid flowchart. Each producer's flow of an item is shared
   // across its consumers in proportion. An item with 3+ producers and 3+ consumers
-  // goes through one shared node, which avoids a tangle of crossing edges.
-  function processGraph(recs, gens, outputs, io) {
+  // goes through one shared node, which avoids a tangle of crossing edges. An edge
+  // says how many belts or pipes it needs when one is not enough.
+  function processGraph(recs, gens, outputs, io, lineOf) {
     const safe = (text) => text.replace(/[^A-Za-z0-9]/g, "_");
     const show = (x) => (x < 0.1 ? String(Number(x.toPrecision(2))) : x.toFixed(1));
     const idOf = (unit) => (unit.gen_id ? "G_" + safe(unit.gen_id) : "R_" + safe(unit.recipe_id));
@@ -197,7 +227,10 @@ const SatisfactorySolver = (() => {
         for (const u of used) for (const m of made) edges.push({ from: m.id, to: u.id, item, rate: (m.rate * -u.rate) / total });
       }
     }
-    edges = edges.filter((e) => e.rate > ACTIVE_TOL);
+    edges = edges.filter((e) => e.rate > ACTIVE_TOL).map((e) => {
+      const line = lineOf(e.item), lines = Math.ceil(e.rate / line.rate_per_min - 1e-3);
+      return { ...e, lines: Math.max(1, lines), line: line.kind };
+    });
 
     // The electricity path: generators, and everything whose output ends up in one
     const path = new Set(nodes.filter((n) => n.type === "generator").map((n) => n.id));
@@ -218,13 +251,13 @@ const SatisfactorySolver = (() => {
     const shape = { recipe: ['["', '"]'], generator: ['(["', '"])'], output: ['[["', '"]]'], pool: ['(("', '"))'] };
     const mermaid = ["flowchart LR",
       ...nodes.map((n) => `  ${n.id}${shape[n.type][0]}${n.label.replace(/"/g, "#quot;")}${shape[n.type][1]}`),
-      ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}/m ${e.item}"| ${e.to}`),
+      ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}/m ${e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}"| ${e.to}`),
       ...green,
     ].join("\n");
     return { nodes, edges: edges.map((e) => ({ ...e, rate: round(e.rate, 4) })), mermaid };
   }
 
-  return { solve, FREE_INPUT, NODES };
+  return { solve, atTier, FREE_INPUT, NODES };
 })();
 
 if (typeof module !== "undefined") module.exports = SatisfactorySolver;   // for the Node test

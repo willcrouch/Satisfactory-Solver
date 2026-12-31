@@ -38,7 +38,8 @@ const state = Object.assign({
 }, load());
 let highs = null;     // the HiGHS solver, once loaded
 let data = null;      // game_data.json: recipes, generators, item tiers
-let sources = [];     // rows of nodes: {name, item, tier, rates [impure, normal, pure]}
+let here = null;      // recipes, belt and pipe at the chosen tier
+let sources = [];     // rows of nodes: {name, item, tier, rates [impure, normal, pure], none while locked}
 let geysers = null;   // the same for Geothermal Generators, with MW as rates
 let answer = null;    // last successful solve
 let zoom = 1;
@@ -67,18 +68,25 @@ async function start() {
     say("The solver did not load. Reload the page; if that does not help, try another browser.", true);
     return;
   }
-  const itemOf = new Map(data.recipe_io.map((l) => [l.recipe_id, l]));   // an extractor has one line: what it gives
-  for (const r of data.recipes.filter((r) => r.is_extraction && r.node)) {
-    const { item, rate_per_min: rate } = itemOf.get(r.recipe_id);
-    const name = r.node.endsWith(" well") ? item + " wells" : item;
-    const row = sources.find((s) => s.name === name);
-    if (row) row.rates.push(rate); else sources.push({ name, item, tier: r.tier_unlocked, rates: [rate] });
-  }
   const geo = data.generators.filter((g) => g.node);
   geysers = { name: "Geysers", tier: geo[0].tier_unlocked, rates: geo.map((g) => g.power_mw) };
   setStatus("on", "Solver ready");
   $("solve").disabled = false;
   render();
+}
+// Miners, belts and pipes get better with the tier, and with them what a node gives
+function readTier() {
+  here = SatisfactorySolver.atTier(data, state.tier);
+  const itemOf = new Map(data.recipe_io.map((l) => [l.recipe_id, l.item]));   // an extractor has one line: what it gives
+  const rateOf = new Map(here.recipe_io.map((l) => [l.recipe_id, l.rate_per_min]));
+  sources = [];
+  for (const r of data.recipes.filter((r) => r.is_extraction && r.node)) {
+    const item = itemOf.get(r.recipe_id);
+    const name = r.node.endsWith(" well") ? item + " wells" : item;
+    let row = sources.find((s) => s.name === name);
+    if (!row) sources.push(row = { name, item, tier: r.tier_unlocked, rates: [] });
+    if (rateOf.has(r.recipe_id)) row.rates.push(rateOf.get(r.recipe_id));
+  }
 }
 // Browsers may keep an open or cached page for a while, so ask the site what is current
 async function checkVersion() {
@@ -119,6 +127,7 @@ const tierOf = (name) => data.item_tiers.find((i) => i.item === name)?.tier ?? 0
 const maximizing = () => state.goals.some((g) => g.how === "max");
 
 function render() {
+  readTier();
   const items = itemsAtTier();
   for (const g of state.goals) if (!items.includes(g.item)) g.item = items.includes("Motor") ? "Motor" : items[0];
 
@@ -145,9 +154,17 @@ function render() {
     : max ? "Making as much as possible needs limits. Enter how many nodes you can use; blank means none."
       : state.limited ? "Enter how many nodes you can use; blank means none."
         : "No limits: the answer tells you what you need, counting on normal nodes.";
-  const rates = (name) => sources.find((s) => s.name === name).rates.map((r) => num(r, 0)).join(" / ");
-  $("rates-hint").textContent = `Per impure / normal / pure node, one extractor at 250% each: ore ${rates("Iron Ore")} (Miner Mk.3), ` +
-    `oil ${rates("Crude Oil")}, wells and nitrogen ${rates("Nitrogen Gas")}. A Water Extractor gives ${num(waterRate(), 0)}.`;
+  const mark = (line) => `${num(line.rate_per_min, 0)} a minute (${line.name.match(/Mk\.\d/)})`;
+  const miner = here.recipes.find((r) => r.is_extraction && r.building.startsWith("Miner")).building;
+  $("tier-hint").textContent = `Counts on ${miner}, belts of ${mark(here.belt)}${here.pipe.name ? ` and pipes of ${mark(here.pipe)}` : ""}. ` +
+    "Each machine gets one belt or pipe per item, and no more than that gets through. Buildings and recipes above this tier are left out.";
+  const rates = (label, name) => {
+    const { tier, rates } = sources.find((s) => s.name === name);
+    return tier > state.tier ? [] : [`${label} ${rates.map((r) => num(r, 0)).join(" / ")}`];
+  };
+  $("rates-hint").textContent = `Per impure / normal / pure node at Tier ${state.tier}, one extractor each at 250%, less what its belt or pipe cannot take: ` +
+    [...rates("ore", "Iron Ore"), ...rates("oil", "Crude Oil"), ...rates("wells and nitrogen", "Nitrogen Gas")].join(", ") + "." +
+    (tierOf(SatisfactorySolver.FREE_INPUT) > state.tier ? "" : ` A Water Extractor gives ${num(waterRate(), 0)}.`);
   const heads = (unit) => [el("span"), ...PURITY.map((p) => el("span", { className: "head", textContent: p })), el("span", { className: "head num", textContent: unit })];
   $("resources").replaceChildren(...heads("Per min"), ...sources.flatMap(nodeRow), ...waterRow());
 
@@ -372,11 +389,18 @@ async function showAnswer() {
   for (const [id, text] of [["outputs", "Nothing left over"], ["inputs", "Nothing"]])
     if (answer[id].length === 0) $(id).replaceChildren(el("tbody", {}, el("tr", {}, el("td", { textContent: text }))));
 
+  const heldBack = (m) => (m.machines > 0.999 ? m.limited_by : null);   // part of one machine still has room
   table("machines", answer.machines, [
-    ["Recipe", (m) => m.name.replace(/ \(Alt\)$/, ""), (m) => (m.is_alternate ? [el("span", { className: "alt", textContent: "ALT" })] : [])],
+    ["Recipe", (m) => m.name.replace(/ \(Alt\)$/, ""), (m) => [
+      ...(m.is_alternate ? [el("span", { className: "alt", textContent: "ALT" })] : []),
+      ...(heldBack(m) ? [el("span", { className: "alt limit", textContent: heldBack(m).toUpperCase() + " LIMIT" })] : []),
+    ]],
     ["Building", (m) => m.building], ["Exact", (m) => m.machines, 2],
     ["Build", (m) => Math.ceil(m.machines - 1e-3), 0], ["MW", (m) => m.mw_used, 1],
   ]);
+  const slowed = [...new Set(answer.machines.map(heldBack).filter(Boolean))].sort();
+  $("limit-key").hidden = slowed.length === 0;
+  $("limit-key").textContent = slowed.map((kind) => `${kind.toUpperCase()} LIMIT: held to the ${num(here[kind].rate_per_min, 0)} a minute that one ${here[kind].name} carries.`).join(" ");
   const [first, second] = power ? ["generators-section", "machines-section"] : ["machines-section", "generators-section"];
   $(first).after($(second));
   for (const id of ["machines", "generators"]) $(id + "-section").hidden = answer[id].length === 0;
@@ -388,9 +412,10 @@ async function showAnswer() {
   const names = Object.fromEntries(answer.nodes.map((n) => [n.id, n.type === "output" ? "Output" : n.name]));
   $("map-text").replaceChildren(...answer.edges.map((e) => el("div", {
     className: e.power ? "feeds" : "",
-    textContent: `${(num(e.rate) + "/m").padStart(12)} ${e.item}:  ${names[e.from]} → ${names[e.to]}`,
+    textContent: `${(num(e.rate) + "/m").padStart(12)} ${e.item}${e.lines > 1 ? ` (${e.lines} ${e.line}s)` : ""}:  ${names[e.from]} → ${names[e.to]}`,
   })));
   $("power-key").hidden = !answer.nodes.some((n) => n.power);
+  $("lines-key").hidden = !answer.edges.some((e) => e.lines > 1);
 
   $("answer").hidden = false;
   $("results").classList.remove("stale");

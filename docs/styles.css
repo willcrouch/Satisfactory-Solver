@@ -136,6 +136,7 @@ th button:focus-visible { outline: 2px solid var(--accent); }
 .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .asked td { font-weight: 600; }
 .alt { margin-left: .5rem; padding: 0 .35rem; font-size: .72rem; font-weight: 600; color: var(--link); border: 1px solid currentColor; border-radius: 3px; }
+.alt.limit { color: var(--bad); background: var(--bad-bg); }
 .scroll { overflow-x: auto; }
 
 .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }

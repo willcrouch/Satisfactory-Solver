@@ -7,11 +7,19 @@ if (require("../stamp_page.cjs").isStale()) {
 const docs = path.join(__dirname, "..", "..", "docs");
 const solver = require(path.join(docs, "solver.js"));
 const data = JSON.parse(fs.readFileSync(path.join(docs, "game_data.json"), "utf8"));
-const { cases, expected } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const { cases, expected, tiers } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 
 const near = (a, b) => Math.abs(a - b) <= 0.02 + 1e-4 * Math.abs(b);
 require(path.join(docs, "vendor", "highs-1.16.1", "highs.js"))().then((highs) => {
   let failed = 0;
+  tiers.forEach((want, tier) => {
+    const got = solver.atTier(data, tier), same = (a, b) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b));
+    const ok = got.belt.rate_per_min === want.belt && got.pipe.rate_per_min === want.pipe &&
+      got.recipes.length === want.recipes.length && got.recipe_io.length === want.flows.length &&
+      want.recipes.every((r, k) => got.recipes[k].recipe_id === r.recipe_id && ["speed", "power_mw", "power_mw_peak"].every((f) => same(got.recipes[k][f], r[f]))) &&
+      want.flows.every((l, k) => got.recipe_io[k].recipe_id === l.recipe_id && got.recipe_io[k].item === l.item && same(got.recipe_io[k].rate_per_min, l.rate_per_min));
+    if (!ok) { failed++; console.log("DIFFERS: the recipes at Tier " + tier); }
+  });
   const count = {};
   cases.forEach((request, k) => {
     const want = expected[k];
