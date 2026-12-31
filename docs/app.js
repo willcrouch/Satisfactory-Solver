@@ -11,6 +11,8 @@ const PRESETS = {         // nodes: [impure, normal, pure]
   },
 };
 
+const VERSION = document.documentElement.dataset.version;   // set by api/stamp_page.cjs
+
 const $ = (id) => document.getElementById(id);
 // All item and recipe text goes through textContent, never innerHTML
 const el = (tag, props = {}, ...children) => {
@@ -47,7 +49,7 @@ function changed() {
 async function start() {
   try {
     [data, highs] = await Promise.all([
-      fetch("game_data.json").then((r) => { if (!r.ok) throw new Error("game data: " + r.status); return r.json(); }),
+      fetch("game_data.json?v=" + VERSION).then((r) => { if (!r.ok) throw new Error("game data: " + r.status); return r.json(); }),
       loadSolver(),
     ]);
   } catch (error) {
@@ -60,6 +62,13 @@ async function start() {
   setStatus("on", "Solver ready");
   $("solve").disabled = false;
   render();
+}
+// Browsers may keep an open or cached page for a while, so ask the site what is current
+async function checkVersion() {
+  try {
+    const response = await fetch("version.txt", { cache: "no-store" });
+    if (response.ok) $("update").hidden = (await response.text()).trim() === VERSION;
+  } catch { /* offline: keep working with what is loaded */ }
 }
 // highs.js names its loader "Module"
 const loadSolver = () => Module({ locateFile: (file) => "vendor/highs-1.16.1/" + file });
@@ -229,6 +238,8 @@ function setUp() {
     changed(); renderAlternates();
   });
   $("controls").addEventListener("submit", (event) => { event.preventDefault(); solve(); });
+  $("reload").addEventListener("click", () => location.reload());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
   $("zoom-in").addEventListener("click", () => setZoom(zoom * 1.25));
   $("zoom-out").addEventListener("click", () => setZoom(zoom / 1.25));
   $("zoom-fit").addEventListener("click", () => setZoom(fitZoom()));
@@ -270,6 +281,7 @@ function buildRequest() {
 }
 
 async function solve() {
+  checkVersion();
   $("solve").disabled = true;
   $("solve").textContent = "Solving";
   try {
@@ -387,3 +399,4 @@ function fitZoom() {
 
 setUp();
 start();
+checkVersion();

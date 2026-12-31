@@ -253,4 +253,5 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 
 ### Deployment
 1. After a game update: copy in the new `en-US.json`, run `Rscript api/data/build_game_data.R`, then the two test scripts.
-2. Push to `main`. GitHub Pages serves `/docs` from it.
+2. After any change in `docs/`: `node api/stamp_page.cjs`. It tags the page's files with a version, so browsers never mix old and new ones, and an open page can say when a newer one is out.
+3. Push to `main`. GitHub Pages serves `/docs` from it.

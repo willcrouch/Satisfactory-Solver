@@ -1,5 +1,9 @@
 // Called by compare_page.R with the cases and R's answers
 const fs = require("fs"), path = require("path");
+if (require("../stamp_page.cjs").isStale()) {
+  console.log("The page changed: run node api/stamp_page.cjs");
+  process.exit(1);
+}
 const docs = path.join(__dirname, "..", "..", "docs");
 const solver = require(path.join(docs, "solver.js"));
 const data = JSON.parse(fs.readFileSync(path.join(docs, "game_data.json"), "utf8"));

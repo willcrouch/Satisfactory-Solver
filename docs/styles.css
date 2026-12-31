@@ -52,6 +52,8 @@ h2, .heading { display: block; font-size: 1rem; font-weight: 600; margin: 0 0 .5
 .dot.on { background: #5cc07f; }
 .dot.off { background: #f0937f; }
 
+.update { display: flex; align-items: center; justify-content: center; gap: .8rem; margin: 0; padding: .5rem 1rem; background: var(--panel); border-bottom: 1px solid var(--line); }
+
 /* Layout */
 main { display: grid; grid-template-columns: 23rem minmax(0, 1fr); gap: 1.25rem; padding: 1.25rem; align-items: start; }
 .controls { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
