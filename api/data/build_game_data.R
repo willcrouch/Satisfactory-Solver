@@ -275,7 +275,18 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
     "gen_nuke_u",      "Nuclear Power Plant (Uranium)",      8,              2500,
     "gen_nuke_pu",     "Nuclear Power Plant (Plutonium)",    8,              2500,
     "gen_nuke_fi",     "Nuclear Power Plant (Ficsonium)",    9,              2500
-  )
+  ) %>% mutate(power_mw_low = power_mw, node = NA_character_)
+
+  # Geothermal burns nothing: one generator per geyser. Its output swings between half and one and a half
+  # times the average. MAM research (Caterium) that costs Motors, so Tier 4 at the earliest.
+  generators_df <- bind_rows(generators_df, tibble(
+    node          = c("impure", "normal", "pure"),
+    gen_id        = paste0("gen_geo_", node),
+    name          = sprintf("Geothermal Generator (%s geyser)", node),
+    tier_unlocked = 4,
+    power_mw      = c(100, 200, 400),
+    power_mw_low  = power_mw / 2
+  ))
 
   generator_io_df <- tribble(
     ~gen_id,           ~item,                 ~rate_per_min,

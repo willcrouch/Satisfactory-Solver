@@ -162,6 +162,21 @@ check("nothing the AWESOME Sink refuses is left without storage", !any(none$outp
 check("nuclear still pays its way at Tier 9", any(grepl("^Nuclear", net(9, nuke)$generators$name)))
 check("storing waste never gives less", left(kept) >= left(none) - 0.01)
 
+cat("\nGeothermal\n")
+one_coal <- list("Coal" = c(0, 1, 0))
+geo <- net(4, one_coal, geysers = c(1, 1, 1))
+check("one geyser of each kind adds 700 MW", abs(left(geo) - left(coal) - 700) < 0.01)
+check("half of that when planning for peak", abs(left(net(4, one_coal, geysers = c(1, 1, 1), use_peak_power = TRUE)) - left(coal) - 350) < 0.01)
+check("none below Tier 4", abs(left(net(3, one_coal, geysers = c(1, 1, 1))) - left(coal)) < 0.01)
+only <- solve_factory(gd, 6, list(), power_slack = 0, max_power = TRUE, geysers = c(9, 13, 9))   # no items, so no books to check
+check("every geyser on the map alone gives 7,100 MW", abs(left(only) - 7100) < 0.01 && nrow(only$machines) == 0)
+frames <- function(...) solve_factory(gd, 6, targets = list("Heavy Modular Frame" = 5), ...)
+with_geo <- frames(geysers = c(0, 0, 1))
+show(with_geo)
+check("a factory burns less with a geyser", with_geo$power$consumed_mw < frames()$power$consumed_mw)
+check("and uses no more than the one it has",
+      abs(with_geo$generators$machines[with_geo$generators$gen_id == "gen_geo_pure"] - 1) < 1e-3)
+
 cat("\nOil wells\n")
 wells <- list("Crude Oil" = c(10, 12, 8, 8, 6, 4))   # every one on the map: 9,900 from nodes, 2,700 from wells
 oil_in <- function(tier) {

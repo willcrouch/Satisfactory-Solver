@@ -16,10 +16,10 @@ caps  <- function(tier, nodes) setNames(rep(list(nodes), length(raw)), raw)[
 
 cases <- list()
 add <- function(tier, targets = list(), maximize = list(), minimize = "power", resources = NULL,
-                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0), max_power = FALSE) {
+                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0), max_power = FALSE, geysers = c(0, 0, 0)) {
   cases[[length(cases) + 1]] <<- list(tier = tier, targets = targets, maximize = maximize, minimize = minimize,
     resources = resources, power_slack = slack, base_power = base, allow_waste_storage = waste, use_peak_power = peak,
-    locked_recipes = as.list(locked), max_power = max_power)
+    locked_recipes = as.list(locked), max_power = max_power, geysers = geysers)
 }
 one <- function(item, value) setNames(list(value), item)
 for (k in seq_len(nrow(items))) {   # every item: each goal once, tiers and settings varied
@@ -60,8 +60,16 @@ for (item in c("Motor", "Plastic", "Heavy Modular Frame", "Turbo Motor", "Nuclea
   add(9, maximize = one(item, 1), resources = map)
 add(8, one("Plastic", 1000), resources = list("Crude Oil" = c(0, 0, 0, 8, 6, 4)))   # wells alone
 
+# Geothermal, for both kinds of plan, on its own, and below its tier (3)
+for (t in 3:9) for (peak in c(FALSE, TRUE)) power(t, caps(t, c(1, 0, 1)), geysers = c(2, 1, 1), peak = peak)
+power(6, list("Coal" = c(0, 0, 0)), geysers = c(9, 13, 9))
+power(9, map, geysers = c(9, 13, 9))
+for (goal in c("power", "inputs")) for (n in 1:3) add(5 + n, bundle, minimize = goal, geysers = replace(c(0, 0, 0), n, 3), peak = n == 2)
+add(6, maximize = one("Motor", 1), resources = caps(6, c(0, 1, 0)), geysers = c(0, 2, 1))
+add(6, one("Heavy Modular Frame", 200), resources = caps(6, c(0, 1, 0)), geysers = c(0, 0, 5))   # does not fit
+
 args <- c("tier", "targets", "maximize", "minimize", "resources", "power_slack", "base_power",
-          "allow_waste_storage", "use_peak_power", "locked_recipes", "max_power")
+          "allow_waste_storage", "use_peak_power", "locked_recipes", "max_power", "geysers")
 part <- as.integer(commandArgs(TRUE))
 if (length(part) == 2) cases <- cases[seq_along(cases) %% part[2] == part[1] %% part[2]]
 expected <- lapply(cases, function(case) {

@@ -15,6 +15,7 @@ const WHOLE_MAP = {
   "Iron Ore": [39, 42, 46], "Copper Ore": [13, 29, 13], "Limestone": [15, 50, 29], "Coal": [15, 31, 16], "Caterium Ore": [0, 9, 8],
   "Raw Quartz": [3, 7, 7], "Sulfur": [6, 5, 5], "Bauxite": [5, 6, 6], "Uranium": [3, 2, 0], "SAM": [10, 6, 3],
   "Crude Oil": [10, 12, 8], "Crude Oil wells": [8, 6, 4], "Nitrogen Gas": [2, 7, 36],
+  "Geysers": [9, 13, 9],
 };
 
 const VERSION = document.documentElement.dataset.version;   // set by api/stamp_page.cjs
@@ -38,6 +39,7 @@ const state = Object.assign({
 let highs = null;     // the HiGHS solver, once loaded
 let data = null;      // game_data.json: recipes, generators, item tiers
 let sources = [];     // rows of nodes: {name, item, tier, rates [impure, normal, pure]}
+let geysers = null;   // the same for Geothermal Generators, with MW as rates
 let answer = null;    // last successful solve
 let zoom = 1;
 
@@ -72,6 +74,8 @@ async function start() {
     const row = sources.find((s) => s.name === name);
     if (row) row.rates.push(rate); else sources.push({ name, item, tier: r.tier_unlocked, rates: [rate] });
   }
+  const geo = data.generators.filter((g) => g.node);
+  geysers = { name: "Geysers", tier: geo[0].tier_unlocked, rates: geo.map((g) => g.power_mw) };
   setStatus("on", "Solver ready");
   $("solve").disabled = false;
   render();
@@ -99,8 +103,9 @@ function say(text, bad = false) {
 // ---------------------------------------------------------------- controls
 const onPower = () => state.tab === "power";
 const area = () => (onPower() ? state.power : state);   // each tab keeps its own nodes and water
+const wholeMap = () => Boolean(area().map) && (onPower() || state.limited || maximizing());
 const nodesOf = (name) => {
-  if (area().map) return WHOLE_MAP[name] ?? [0, 0, 0];
+  if (wholeMap()) return WHOLE_MAP[name] ?? [0, 0, 0];
   return Array.isArray(area().nodes[name]) ? area().nodes[name] : ["", "", ""];
 };
 const amountOf = ({ name, rates }) => rates.reduce((total, rate, k) => total + rate * (Number(nodesOf(name)[k]) || 0), 0);
@@ -122,7 +127,7 @@ function render() {
   for (const id of ["goal-section", "limited-row", "grid"]) $(id).hidden = power;
   $("goals").disabled = $("grid").disabled = power;   // a hidden field with a bad number would block Solve
   $("whole-map").checked = Boolean(area().map);
-  for (const button of $("presets").children) button.hidden = area().map || (power && button.textContent in PRESETS);
+  for (const button of $("presets").children) button.hidden = wholeMap() || (power && button.textContent in PRESETS);
   $("goals").replaceChildren(...state.goals.map((g, i) => goalRow(g, i, items, maxRows)));
 
   const max = maxRows > 0;
@@ -143,11 +148,19 @@ function render() {
   const rates = (name) => sources.find((s) => s.name === name).rates.map((r) => num(r, 0)).join(" / ");
   $("rates-hint").textContent = `Per impure / normal / pure node, one extractor at 250% each: ore ${rates("Iron Ore")} (Miner Mk.3), ` +
     `oil ${rates("Crude Oil")}, wells and nitrogen ${rates("Nitrogen Gas")}. A Water Extractor gives ${num(waterRate(), 0)}.`;
-  $("resources").replaceChildren(
-    el("span"), ...PURITY.map((p) => el("span", { className: "head", textContent: p })), el("span", { className: "head num", textContent: "Per min" }),
-    ...sources.flatMap(nodeRow), ...waterRow());
+  const heads = (unit) => [el("span"), ...PURITY.map((p) => el("span", { className: "head", textContent: p })), el("span", { className: "head num", textContent: unit })];
+  $("resources").replaceChildren(...heads("Per min"), ...sources.flatMap(nodeRow), ...waterRow());
+
+  const locked = geysers.tier > state.tier;
+  $("geo-label").textContent = "Include geothermal generators" + (locked ? ` (Tier ${geysers.tier})` : "");
+  $("geo").disabled = locked;
+  $("geo").checked = geothermal();
+  $("geo-panel").hidden = $("geo-panel").disabled = !geothermal();
+  $("geysers").replaceChildren(...heads("MW"), ...(locked ? [] : nodeRow(geysers)));
+  $("geo-hint").textContent = `One generator per geyser: ${geysers.rates.join(" / ")} MW on average, swinging from half to one and a half times that. Planning for peak draw counts the lowest.`;
   renderAlternates();
 }
+const geothermal = () => Boolean(area().geo) && geysers.tier <= state.tier;
 
 const lockedRow = (name, tier) => [el("span", { textContent: name }), el("span", { className: "locked", textContent: "Unlocks at Tier " + tier })];
 const countBox = (id, label, value, onInput) => {
@@ -164,7 +177,7 @@ function nodeRow(source) {
     area().nodes[name] = nodesOf(name).map((old, j) => (j === k ? value : old));
     total.textContent = num(amountOf(source), 0);
   }));
-  for (const box of boxes) box.disabled = Boolean(area().map);
+  for (const box of boxes) box.disabled = wholeMap();
   return [el("span", { textContent: name }), ...boxes, total];
 }
 
@@ -238,6 +251,7 @@ function setUp() {
   $("tier").addEventListener("change", () => { state.tier = Number($("tier").value); changed(); if (data) render(); });
   $("limited").addEventListener("change", () => { state.limited = $("limited").checked; changed(); render(); });
   $("whole-map").addEventListener("change", () => { area().map = $("whole-map").checked; changed(); render(); });
+  $("geo").addEventListener("change", () => { area().geo = $("geo").checked; changed(); render(); });
   for (const id of ["slack", "base"]) $(id).addEventListener("input", () => { state[id] = $(id).value; changed(); });
   for (const id of ["peak", "waste"]) $(id).addEventListener("change", () => { state[id] = $(id).checked; changed(); });
   $("add-goal").addEventListener("click", () => {
@@ -249,7 +263,7 @@ function setUp() {
 
   const preset = (name, amounts) => {
     const button = el("button", { type: "button", className: "quiet", textContent: name });
-    button.addEventListener("click", () => { area().nodes = structuredClone(amounts); changed(); render(); });
+    button.addEventListener("click", () => { area().nodes = { ...structuredClone(amounts), Geysers: nodesOf("Geysers") }; changed(); render(); });
     return button;
   };
   $("presets").append(...Object.entries(PRESETS).map(([name, amounts]) => preset(name, amounts)), preset("Clear all", {}));
@@ -296,14 +310,17 @@ function buildRequest() {
     tier: state.tier, targets, maximize, minimize: state.minimize, max_power: power, resources: null,
     power_slack: power ? 0 : Number(state.slack) / 100, base_power: power ? 0 : Number(state.base),
     allow_waste_storage: state.waste, use_peak_power: state.peak, locked_recipes: state.off,
+    geysers: geothermal() ? nodesOf("Geysers").map((n) => Number(n) || 0) : [0, 0, 0],
   };
+  const anyGeyser = request.geysers.some((n) => n !== 0);
+  if (geothermal() && !anyGeyser) throw new Error("Enter how many geysers you can use, or untick geothermal.");
   if (power || state.limited || maximizing()) {
     // Oil nodes and oil wells are two rows of one item: six counts
     request.resources = {};
     for (const s of sources.filter((s) => s.tier <= state.tier))
       request.resources[s.item] = [...(request.resources[s.item] ?? []), ...nodesOf(s.name).map((n) => Number(n) || 0)];
     for (const [item, nodes] of Object.entries(request.resources)) if (!nodes.some((n) => n !== 0)) delete request.resources[item];
-    if (Object.keys(request.resources).length === 0) throw new Error("Enter at least one node you can use.");
+    if (Object.keys(request.resources).length === 0 && !(power && anyGeyser)) throw new Error("Enter at least one node you can use.");
     const water = SatisfactorySolver.FREE_INPUT;
     if (area().water !== "" && tierOf(water) <= state.tier) request.resources[water] = Number(area().water);
   }
@@ -351,8 +368,9 @@ async function showAnswer() {
     el("tbody", {}, ...rows.map((r) => el("tr", { className: asked.has(r.item) ? "asked" : "" },
       el("td", { textContent: r.item + note(r.item) }), el("td", { className: "num", textContent: num(r.rate_per_min) })))));
   rates("outputs", answer.outputs, (item) => (asked.has(item) ? "" : " (left over)"));
-  if (answer.outputs.length === 0) $("outputs").replaceChildren(el("tbody", {}, el("tr", {}, el("td", { textContent: "Nothing left over" }))));
   rates("inputs", [...answer.inputs].sort((a, b) => b.rate_per_min - a.rate_per_min), () => "");
+  for (const [id, text] of [["outputs", "Nothing left over"], ["inputs", "Nothing"]])
+    if (answer[id].length === 0) $(id).replaceChildren(el("tbody", {}, el("tr", {}, el("td", { textContent: text }))));
 
   table("machines", answer.machines, [
     ["Recipe", (m) => m.name.replace(/ \(Alt\)$/, ""), (m) => (m.is_alternate ? [el("span", { className: "alt", textContent: "ALT" })] : [])],
@@ -361,7 +379,7 @@ async function showAnswer() {
   ]);
   const [first, second] = power ? ["generators-section", "machines-section"] : ["machines-section", "generators-section"];
   $(first).after($(second));
-  $("generators-section").hidden = answer.generators.length === 0;
+  for (const id of ["machines", "generators"]) $(id + "-section").hidden = answer[id].length === 0;
   table("generators", answer.generators, [
     ["Generator", (g) => g.name], ["Exact", (g) => g.machines, 2],
     ["Build", (g) => Math.ceil(g.machines - 1e-3), 0], ["MW", (g) => g.mw_generated, 1],

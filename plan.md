@@ -70,6 +70,7 @@ Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `ap
    * **Coal Generator (75 MW, 45/m Water):** Coal (15/m, T3), Compacted Coal (50/7/m, T3), Petroleum Coke (25/m, T5).
    * **Fuel Generator (250 MW):** Fuel (20/m, T5), Turbofuel (7.5/m, T5), Rocket Fuel (25/6/m, T8), Ionized Fuel (3/m, T9).
    * **Nuclear Power Plant (2500 MW, 240/m Water):** Uranium Fuel Rod (0.2/m -> +10/m Uranium Waste, T8), Plutonium Fuel Rod (0.1/m -> +1/m Plutonium Waste, T8), Ficsonium Fuel Rod (1/m -> 0 waste, T9).
+   * **Geothermal Generator (one per geyser, no fuel):** 100 / 200 / 400 MW on average for an impure / normal / pure geyser, swinging from half to one and a half times that (`power_mw_low` is the half). MAM research that costs Motors, so T4 at the earliest. Only counted when geysers are given.
 7. **Fixed-Point Tier Propagation:** Alternate and MAM recipes lack direct milestone tiers in `FGSchematic`. Seed raw extracted resources with their unlock tiers, then iteratively relax:
    * Generators take part in this step, because nuclear waste is made only by them.
    * $\text{tier}(\text{item}) = \min_{r \text{ producing item}} \max(\text{base\_tier}(r), \max_{k \in \text{inputs}(r)} \text{tier}(k))$
@@ -79,7 +80,7 @@ Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `ap
 A named list containing:
 * `recipes`: `recipe_id, name, building, tier_unlocked, is_alternate, is_extraction, power_mw, power_mw_peak`
 * `recipe_io`: `recipe_id, item, rate_per_min` (negative = input, positive = output)
-* `generators`: `gen_id, name, tier_unlocked, power_mw`
+* `generators`: `gen_id, name, tier_unlocked, power_mw, power_mw_low, node` (the last only for geysers)
 * `generator_io`: `gen_id, item, rate_per_min` (negative = fuel/water, positive = nuclear waste)
 * `item_tiers`: `item, tier` (all producible items with minimum unlock tier)
 * `raw_resources`: character vector of the 13 raw resource display names
@@ -93,11 +94,11 @@ A named list containing:
 *(HiGHS is preferred over GLPK for numerical stability across wide Satisfactory scales like 0.5 Nuclear Pasta/min vs. 1,200 Water/min.)*
 
 ### Mathematical Model (Continuous LP)
-Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` for `power_mw_peak` if `use_peak_power == TRUE`.
+Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` for `power_mw_peak` (and geothermal for its lowest output) if `use_peak_power == TRUE`.
 
 * **Decision Variables** (all $\ge 0$):
   * $x_r$: Clock-adjusted machine count for recipe $r$ (fractional values = underclocking).
-  * $g_p$: Generator count for fuel profile $p$.
+  * $g_p$: Generator count for fuel profile $p$. For geothermal, at most the number of geysers of that kind.
   * $y_i$: Net final output / AWESOME Sink surplus of item $i$ per minute.
 * **Objective** (one of four; the first three also get the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
   * As much as possible: $\max \sum_{i} w_i y_i$, where $w_i$ are user weights. With several items this tends to put everything into one; set amounts for a mix.
@@ -180,7 +181,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 }
 ```
 
-`resources` are nodes: `[impure, normal, pure]`, for Crude Oil optionally followed by three counts for wells, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. For the most electricity, send `"max_power": true` with `resources` and none of those three; `headroom_mw` is then what is left for the grid (send `"power_slack": 0`). `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+`resources` are nodes: `[impure, normal, pure]`, for Crude Oil optionally followed by three counts for wells, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. For the most electricity, send `"max_power": true` with `resources` and none of those three; `headroom_mw` is then what is left for the grid (send `"power_slack": 0`). `"locked_recipes"` lists the ids of alternates not unlocked yet. `"geysers": [impure, normal, pure]` adds geothermal power. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
 
 **Response Payload (`@serializer unboxedJSON`):**
 ```json
@@ -228,6 +229,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * Tier selector dropdown (`Tier 0` through `Tier 9`). Changing Tier greys out target items (with the tier they need) and raw resources not yet unlocked. A folded checklist turns single alternate recipes off.
    * **Power Slack (%)** numeric input (default `5`).
    * **Baseline Grid Power (MW)** numeric input (default `0`, for factories drawing from an existing global grid).
+   * **Geothermal** checkbox (default off, on both tabs), which opens a row for impure, normal and pure geysers. The whole-map switch fills in 9 / 13 / 9.
    * Checkboxes: `Use Peak Variable Power` (default off), `Allow Radioactive Waste Storage` (default off).
 3. **Target Outputs Builder:**
    * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).

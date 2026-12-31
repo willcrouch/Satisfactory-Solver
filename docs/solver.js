@@ -27,7 +27,7 @@ const SatisfactorySolver = (() => {
       if (!(value >= 0 && value <= high)) throw new Error(`${name}: enter a number from 0 to ${high}.`);
     };
     const wanted = { ...r.targets, ...r.maximize };
-    const firstGenerator = Math.min(...data.generators.map((g) => g.tier_unlocked));
+    const firstGenerator = Math.min(...data.generators.filter((g) => !g.node).map((g) => g.tier_unlocked));   // geysers aside
     if (r.max_power && r.tier < firstGenerator) throw new Error(`Tier ${r.tier} has no automated generators. They start at Tier ${firstGenerator}.`);
     if (!r.max_power && Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
     for (const [name, value] of Object.entries(wanted)) {
@@ -37,6 +37,7 @@ const SatisfactorySolver = (() => {
       if (known.tier > r.tier) throw new Error(`${name} needs Tier ${known.tier}.`);
     }
     for (const [name, nodes] of Object.entries(r.resources ?? {})) for (const n of [nodes].flat()) range(n, name, 10000);
+    for (const n of r.geysers ?? []) range(n, "Geysers", 10000);
     range(r.power_slack * 100, "Headroom", 1000);
     range(r.base_power, "Already on the grid", MAX);
     if (r.base_power === 0 && r.tier < firstGenerator)
@@ -51,7 +52,8 @@ const SatisfactorySolver = (() => {
   //          the same three for wells} (left out = none, except Water: a
   //          number of extractors, left out = no limit) or null for no limits, which counts
   //          on normal nodes, power_slack, base_power, allow_waste_storage, use_peak_power,
-  //          locked_recipes [ids not unlocked yet]
+  //          locked_recipes [ids not unlocked yet], geysers [impure, normal, pure] for geothermal
+  //          (left out = none)
   function solve(highs, data, request) {
     check(data, request);
     const { tier, targets, maximize, minimize, resources, power_slack: slack, base_power: base } = request;
@@ -59,7 +61,9 @@ const SatisfactorySolver = (() => {
     const locked = new Set(request.locked_recipes);
     const recs = data.recipes.filter((r) => r.tier_unlocked <= tier && !locked.has(r.recipe_id))
       .map((r, k) => ({ ...r, v: "x" + k, mw: request.use_peak_power ? r.power_mw_peak : r.power_mw }));
-    const gens = data.generators.filter((g) => g.tier_unlocked <= tier).map((g, k) => ({ ...g, v: "g" + k }));
+    const geysers = (g) => request.geysers?.[NODES.indexOf(g.node)] ?? 0;
+    const gens = data.generators.filter((g) => g.tier_unlocked <= tier && (!g.node || geysers(g) > 0))
+      .map((g, k) => ({ ...g, v: "g" + k, power_mw: request.use_peak_power ? g.power_mw_low : g.power_mw }));
     const recById = new Map(recs.map((r) => [r.recipe_id, r]));
     const genById = new Map(gens.map((g) => [g.gen_id, g]));
 
@@ -103,6 +107,7 @@ const SatisfactorySolver = (() => {
       if (!resources) return node === "normal" ? null : `${v} = 0`;
       return `${v} <= ${given?.[NODES.indexOf(node)] ?? 0}`;
     }).filter(Boolean);
+    for (const g of gens) if (g.node) limits.push(`${g.v} <= ${geysers(g)}`);
 
     const run = (objective, share) => highs.solve([
       "Maximize", ` goal: ${objective}`, "Subject To", ...rows.map((r) => " " + r), "Bounds", ` ${share}`, ...limits.map((l) => " " + l),

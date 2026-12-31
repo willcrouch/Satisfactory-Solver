@@ -58,6 +58,16 @@ read_nodes <- function(body) {
   x
 }
 
+# [impure, normal, pure]
+read_geysers <- function(body) {
+  x <- body[["geysers"]]
+  if (is.null(x)) return(c(0, 0, 0))
+  if (!is.list(x) || length(x) != 3 ||
+      !all(vapply(x, function(v) is.numeric(v) && length(v) == 1 && is.finite(v) && v >= 0 && v <= 10000, logical(1))))
+    stop("geysers must be [impure, normal, pure] from 0 to 10000", call. = FALSE)
+  as.numeric(unlist(x))
+}
+
 read_solve_request <- function(text) {
   body <- tryCatch(jsonlite::fromJSON(text, simplifyVector = FALSE), error = function(e) NULL)
   if (!is.list(body) || is.null(names(body))) stop("The request body must be a JSON object", call. = FALSE)
@@ -65,7 +75,7 @@ read_solve_request <- function(text) {
   tier       <- read_number(body, "tier", 9, 0, 9)
   base_power <- read_number(body, "base_power", 0, 0, 1e6)
   max_power  <- isTRUE(body[["max_power"]])
-  first_gen  <- min(GAME_DATA$generators$tier_unlocked)
+  first_gen  <- min(GAME_DATA$generators$tier_unlocked[is.na(GAME_DATA$generators$node)])   # geysers aside
   if (max_power && tier < first_gen)
     stop(sprintf("Tier %s has no automated generators. They start at Tier %s", tier, first_gen), call. = FALSE)
   if (base_power == 0 && tier < first_gen)
@@ -89,9 +99,11 @@ read_solve_request <- function(text) {
   }
 
   resources <- read_nodes(body)
+  geysers   <- read_geysers(body)
   if (length(resources) == 0) {
-    if (max_power || length(maximize) > 0) stop("Maximizing needs at least one resource node", call. = FALSE)
-    resources <- NULL   # targets only: no caps, the answer is what they need
+    if (length(maximize) > 0 || (max_power && sum(geysers) == 0))
+      stop("Maximizing needs at least one resource node", call. = FALSE)
+    if (!max_power) resources <- NULL   # targets only: no caps, the answer is what they need
   }
 
   locked <- body[["locked_recipes"]]
@@ -109,7 +121,8 @@ read_solve_request <- function(text) {
     allow_waste_storage = isTRUE(body[["allow_waste_storage"]]),
     use_peak_power      = isTRUE(body[["use_peak_power"]]),
     locked_recipes      = unlist(locked),
-    max_power           = max_power
+    max_power           = max_power,
+    geysers             = geysers
   )
 }
 

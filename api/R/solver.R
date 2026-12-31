@@ -21,19 +21,27 @@ TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 #            resource, for Crude Oil optionally followed by wells (left out = none) and a number of extractors for Water (left out =
 #            no limit), or NULL for no limits at all, which counts on normal nodes
 # locked_recipes: ids of recipes not unlocked yet
+# geysers:   c(impure, normal, pure) geysers with a Geothermal Generator. With
+#            use_peak_power they count at their lowest output instead of the average
 # max_power: TRUE for the most electricity left after the machines' own use, from the
 #            resources given; targets and maximize stay empty
 solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
                           maximize = list(), minimize = c("power", "inputs"),
                           power_slack = 0.05, base_power = 0,
                           allow_waste_storage = FALSE, use_peak_power = FALSE,
-                          locked_recipes = character(0), max_power = FALSE) {
+                          locked_recipes = character(0), max_power = FALSE,
+                          geysers = c(0, 0, 0)) {
   minimize <- match.arg(minimize)
 
   recs <- game_data$recipes[game_data$recipes$tier_unlocked <= tier &
                               !game_data$recipes$recipe_id %in% unlist(locked_recipes), ]
   gens <- game_data$generators[game_data$generators$tier_unlocked <= tier, ]
-  if (use_peak_power) recs$power_mw <- recs$power_mw_peak
+  gens$most <- ifelse(is.na(gens$node), Inf, unlist(geysers)[match(gens$node, NODES)])
+  gens <- gens[gens$most > 0, ]
+  if (use_peak_power) {
+    recs$power_mw <- recs$power_mw_peak
+    gens$power_mw <- gens$power_mw_low
+  }
 
   rec_io <- game_data$recipe_io[game_data$recipe_io$recipe_id %in% recs$recipe_id, ]
   gen_io <- game_data$generator_io[game_data$generator_io$gen_id %in% gens$gen_id, ]
@@ -107,6 +115,7 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   # --- Nuclear waste may not pile up unless storage is allowed, past what was asked for ---
   ub <- rep(Inf, n_vars)
   ub[idx_x[match(ext$recipe_id, recs$recipe_id)]] <- nodes
+  ub[idx_g] <- gens$most
   waste <- items[items %in% WASTE_ITEMS]
   if (!allow_waste_storage)
     ub[idx_y[match(waste, items)]] <- ifelse(waste %in% names(weights), Inf, ifelse(waste %in% names(amounts), amounts[waste], 0))
