@@ -319,8 +319,11 @@ async function showAnswer() {
   ]);
 
   const names = Object.fromEntries(answer.nodes.map((n) => [n.id, n.type === "output" ? "Output" : n.name]));
-  $("map-text").textContent = answer.edges
-    .map((e) => `${(num(e.rate) + "/m").padStart(12)} ${e.item}:  ${names[e.from]} → ${names[e.to]}`).join("\n");
+  $("map-text").replaceChildren(...answer.edges.map((e) => el("div", {
+    className: e.power ? "feeds" : "",
+    textContent: `${(num(e.rate) + "/m").padStart(12)} ${e.item}:  ${names[e.from]} → ${names[e.to]}`,
+  })));
+  $("power-key").hidden = !answer.nodes.some((n) => n.power);
 
   $("answer").hidden = false;
   $("results").classList.remove("stale");

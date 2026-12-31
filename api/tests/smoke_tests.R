@@ -132,6 +132,15 @@ for (k in seq_len(nrow(miners))) cat(sprintf("  %s: %.2f, %.1f MW\n", miners$nam
 check("all 8 iron nodes are used, one miner each", abs(sum(miners$machines) - 8) < 1e-3)
 check("they give 4,200 a minute", abs(w$inputs$rate_per_min[w$inputs$item == "Iron Ore"] - 4200) < 0.1)
 
+cat("\nElectricity path\n")
+for (r in list(a, b, c1)) {
+  gen <- r$nodes$id[r$nodes$type == "generator"]
+  check("generators and what goes straight into them are marked",
+        all(r$nodes$power[r$nodes$id %in% c(gen, r$edges$from[r$edges$to %in% gen])]) && all(r$edges$power[r$edges$to %in% gen]))
+  asked <- r$edges[startsWith(r$edges$to, "OUT_"), ]
+  check("what goes to an output is not", nrow(asked) > 0 && !any(asked$power))
+}
+
 cat("\nTiers: only what is unlocked gets used\n")
 t4 <- solve_factory(gd, 4, targets = list("Motor" = 10))
 show(t4)

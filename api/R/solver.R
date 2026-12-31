@@ -250,6 +250,26 @@ build_process_graph <- function(recs, gens, outs, rec_io, gen_io, pool_nodes = T
   }
   edges <- edges[edges$rate > ACTIVE_TOL, ]
 
+  # The electricity path: generators, and everything whose output ends up in one
+  path <- nodes$id[nodes$type == "generator"]
+  repeat {
+    more <- setdiff(edges$from[edges$to %in% path], path)
+    if (length(more) == 0) break
+    path <- c(path, more)
+  }
+  nodes$power <- nodes$id %in% path
+  edges$power <- edges$to %in% path
+  feeds <- nodes$id[nodes$power & nodes$type != "generator"]
+  green <- if (length(path) > 0) c(
+    "  classDef power fill:#277a43,stroke:#277a43,color:#ffffff",
+    "  classDef feeds stroke:#3fa45f,stroke-width:4px",
+    sprintf("  class %s power", paste(nodes$id[nodes$type == "generator"], collapse = ",")),
+    if (length(feeds) > 0) c(
+      sprintf("  class %s feeds", paste(feeds, collapse = ",")),
+      sprintf("  linkStyle %s stroke:#3fa45f,stroke-width:3px", paste(which(edges$power) - 1, collapse = ","))
+    )
+  )
+
   shape <- list(recipe = c('["', '"]'), generator = c('(["', '"])'),
                 output = c('[["', '"]]'), pool = c('(("', '"))'))
   node_lines <- vapply(seq_len(nrow(nodes)), function(k) {
@@ -261,7 +281,7 @@ build_process_graph <- function(recs, gens, outs, rec_io, gen_io, pool_nodes = T
   edges$rate <- round(edges$rate, 4)
   rownames(edges) <- rownames(nodes) <- NULL
   list(nodes = nodes, edges = edges,
-       mermaid = paste(c("flowchart LR", node_lines, edge_lines), collapse = "\n"))
+       mermaid = paste(c("flowchart LR", node_lines, edge_lines, green), collapse = "\n"))
 }
 
 `%||%` <- function(a, b) if (!is.null(a) && length(a) > 0) a else b

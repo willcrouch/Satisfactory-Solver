@@ -125,7 +125,8 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
 3. For each active item, allocate producer flows proportionally across consumers (`recipe inputs + generator inputs + net outputs`) and emit:
    * Edge objects: `{ from, to, item, rate }`
    * Mermaid edges: `SRC -->|"100.0/m Iron Ingot"| DST`
-4. **Enhancement for Large Graphs:** If an item has $\ge 3$ active producers AND $\ge 3$ active consumers, optionally route it through a lightweight virtual pool node (`POOL_<item>`) to reduce visual edge crossings.
+4. **Electricity Path:** Generators are solid green, and every node and arrow whose flow ends up in a generator is outlined green. Nodes and edges carry `power: true` for the same.
+5. **Enhancement for Large Graphs:** If an item has $\ge 3$ active producers AND $\ge 3$ active consumers, optionally route it through a lightweight virtual pool node (`POOL_<item>`) to reduce visual edge crossings.
 
 ---
 

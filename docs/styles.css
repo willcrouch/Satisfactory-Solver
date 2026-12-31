@@ -132,6 +132,11 @@ th button:focus-visible { outline: 2px solid var(--accent); }
 .tools button { font-size: .85rem; padding: .25rem .6rem; }
 .map, .map-text { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; max-height: min(75vh, 48rem); overflow: auto; margin: 0; }
 .map svg { display: block; max-width: none !important; }
+.key { display: flex; align-items: center; gap: .4rem; margin: 0 0 .5rem; }
+.swatch { width: 1rem; height: .75rem; border: 3px solid #3fa45f; border-radius: 2px; }
+.swatch.made { background: #277a43; border-color: #277a43; }
+.swatch:not(.made) { margin-left: .8rem; }
+.map-text .feeds { color: var(--good); }
 .map-text { padding: 1rem; font: 13px/1.6 Consolas, ui-monospace, monospace; }
 
 @media (max-width: 60rem) {

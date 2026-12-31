@@ -182,10 +182,27 @@ const SatisfactorySolver = (() => {
     }
     edges = edges.filter((e) => e.rate > ACTIVE_TOL);
 
+    // The electricity path: generators, and everything whose output ends up in one
+    const path = new Set(nodes.filter((n) => n.type === "generator").map((n) => n.id));
+    for (let size = -1; size !== path.size;) {
+      size = path.size;
+      for (const e of edges) if (path.has(e.to)) path.add(e.from);
+    }
+    for (const n of nodes) n.power = path.has(n.id);
+    for (const e of edges) e.power = path.has(e.to);
+    const ids = (isGenerator) => nodes.filter((n) => n.power && (n.type === "generator") === isGenerator).map((n) => n.id).join(",");
+    const green = path.size === 0 ? [] : [
+      "  classDef power fill:#277a43,stroke:#277a43,color:#ffffff",
+      "  classDef feeds stroke:#3fa45f,stroke-width:4px",
+      `  class ${ids(true)} power`,
+      ...(ids(false) ? [`  class ${ids(false)} feeds`, `  linkStyle ${edges.flatMap((e, k) => (e.power ? [k] : [])).join(",")} stroke:#3fa45f,stroke-width:3px`] : []),
+    ];
+
     const shape = { recipe: ['["', '"]'], generator: ['(["', '"])'], output: ['[["', '"]]'], pool: ['(("', '"))'] };
     const mermaid = ["flowchart LR",
       ...nodes.map((n) => `  ${n.id}${shape[n.type][0]}${n.label.replace(/"/g, "#quot;")}${shape[n.type][1]}`),
       ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}/m ${e.item}"| ${e.to}`),
+      ...green,
     ].join("\n");
     return { nodes, edges: edges.map((e) => ({ ...e, rate: round(e.rate, 4) })), mermaid };
   }
