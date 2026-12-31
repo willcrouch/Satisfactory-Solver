@@ -9,17 +9,17 @@ gd <- readRDS(file.path(api, "data", "game_data.rds"))
 
 raw   <- setdiff(gd$raw_resources, "Water")
 alts  <- gd$recipes$recipe_id[gd$recipes$is_alternate]
-items <- gd$item_tiers[!gd$item_tiers$item %in% c(gd$raw_resources, WASTE_ITEMS), ]
+items <- gd$item_tiers[!gd$item_tiers$item %in% gd$raw_resources, ]
 # The same nodes c(impure, normal, pure) for every raw resource unlocked at a tier
 caps  <- function(tier, nodes) setNames(rep(list(nodes), length(raw)), raw)[
   gd$item_tiers$tier[match(raw, gd$item_tiers$item)] <= tier]
 
 cases <- list()
 add <- function(tier, targets = list(), maximize = list(), minimize = "power", resources = NULL,
-                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0)) {
+                slack = 0.05, base = if (tier < 3) 500 else 0, waste = FALSE, peak = FALSE, locked = character(0), max_power = FALSE) {
   cases[[length(cases) + 1]] <<- list(tier = tier, targets = targets, maximize = maximize, minimize = minimize,
     resources = resources, power_slack = slack, base_power = base, allow_waste_storage = waste, use_peak_power = peak,
-    locked_recipes = as.list(locked))
+    locked_recipes = as.list(locked), max_power = max_power)
 }
 one <- function(item, value) setNames(list(value), item)
 for (k in seq_len(nrow(items))) {   # every item: each goal once, tiers and settings varied
@@ -39,15 +39,36 @@ add(6, one("Heavy Modular Frame", 10), maximize = one("Motor", 1), resources = c
 add(6, one("Heavy Modular Frame", 200), resources = caps(6, c(0, 1, 0)))   # does not fit
 add(9, one("Ballistic Warp Drive", 50), resources = caps(9, c(1, 0, 0)))   # does not fit
 
+# Most electricity: every tier with generators, all resources and single ones
+power <- function(tier, resources, ...) add(tier, resources = resources, slack = 0, max_power = TRUE, ...)
+for (t in 3:9) {
+  power(t, caps(t, c(0, 1, 0)))
+  power(t, caps(t, c(2, 0, 1)), peak = TRUE, waste = TRUE)
+  power(t, c(caps(t, c(1, 1, 0)), Water = 10), locked = if (t %% 2) alts else alts[c(TRUE, FALSE)])
+  for (fuel in list("Coal", "Crude Oil", c("Coal", "Sulfur"), c("Crude Oil", "Coal", "Sulfur"), "Uranium", "Iron Ore")) {
+    here <- caps(t, c(1, 2, 0))
+    if (all(fuel %in% names(here))) power(t, here[fuel], waste = t %% 2 == 0)
+  }
+}
+
+# Every node on the map (oil: nodes, then wells)
+map <- list("Iron Ore" = c(39, 42, 46), "Copper Ore" = c(13, 29, 13), "Limestone" = c(15, 50, 29), "Coal" = c(15, 31, 16),
+            "Caterium Ore" = c(0, 9, 8), "Raw Quartz" = c(3, 7, 7), "Sulfur" = c(6, 5, 5), "Bauxite" = c(5, 6, 6),
+            "Uranium" = c(3, 2, 0), "SAM" = c(10, 6, 3), "Crude Oil" = c(10, 12, 8, 8, 6, 4), "Nitrogen Gas" = c(2, 7, 36))
+for (t in 3:9) for (waste in c(FALSE, TRUE)) power(t, map[names(caps(t, 0))], waste = waste)
+for (item in c("Motor", "Plastic", "Heavy Modular Frame", "Turbo Motor", "Nuclear Pasta", "Ballistic Warp Drive", "Plutonium Fuel Rod"))
+  add(9, maximize = one(item, 1), resources = map)
+add(8, one("Plastic", 1000), resources = list("Crude Oil" = c(0, 0, 0, 8, 6, 4)))   # wells alone
+
 args <- c("tier", "targets", "maximize", "minimize", "resources", "power_slack", "base_power",
-          "allow_waste_storage", "use_peak_power", "locked_recipes")
+          "allow_waste_storage", "use_peak_power", "locked_recipes", "max_power")
 part <- as.integer(commandArgs(TRUE))
 if (length(part) == 2) cases <- cases[seq_along(cases) %% part[2] == part[1] %% part[2]]
 expected <- lapply(cases, function(case) {
   r <- do.call(solve_factory, c(list(game_data = gd), case[args[args %in% names(case)]]))
   if (r$status != "optimal") return(list(status = r$status, share = r$share_possible %||% -1))
   asked <- c(names(case$targets), names(case$maximize))
-  list(status = r$status, consumed = r$power$consumed_mw,
+  list(status = r$status, consumed = r$power$consumed_mw, left = r$power$headroom_mw,
        ore = sum(r$inputs$rate_per_min[r$inputs$item != "Water"]),
        made = as.list(setNames(r$outputs$rate_per_min, r$outputs$item)[asked]))
 })

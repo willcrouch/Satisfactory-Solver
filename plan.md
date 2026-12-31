@@ -6,6 +6,7 @@ Build a decoupled web application for planning optimal Satisfactory 1.0+ product
 1. **Tier Selection:** Filter all unlocked buildings, recipes, and generators by selected Milestone Tier (`0–9`).
 2. **Resource Constraints:** Allow a limit on impure, normal and pure nodes for each raw resource, or no limits when amounts are set. Water has no cap unless a number of Water Extractors is entered; otherwise it only costs their electricity.
    * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
+   * **2b. Most electricity:** From the nodes of one area, the most electricity left for the grid after the area's own machines are paid for.
 3. **Alternate Recipes:** All alternate recipes count as available once their building and input items are reachable at or below the selected tier, except the ones the user unticks.
 4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
    * **4a. Configurable Power Slack:** Enforce a user-defined headroom buffer (default `5%`, i.e., `1.05x` total consumed MW).
@@ -61,7 +62,7 @@ Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `ap
    |---|---|---|
    | Miner Mk.3 (counted on at every tier) | 300 / 600 / 1200 | 151.1 |
    | Oil Extractor | 150 / 300 / 600 | 134.3 |
-   | Resource Well Extractor (Nitrogen Gas) | 75 / 150 / 300 | the pressurizer's power, spread at 150 MW per 120/min |
+   | Resource Well Extractor (Nitrogen Gas, and Crude Oil wells from T8) | 75 / 150 / 300 | nitrogen 18.9 / 37.8 / 75.5, oil 42.0 / 83.9 / 167.9: the map's pressurizers (503.7 MW each) spread over what their wells give |
    | Water Extractor (100%) | 120 | 20 |
 
    * Resources unlock at: Iron Ore, Copper Ore, Limestone (T0), Caterium Ore, Raw Quartz, SAM (T1), Coal, Sulfur, Water (T3), Crude Oil (T5), Bauxite (T7), Uranium, Nitrogen Gas (T8).
@@ -98,10 +99,11 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
   * $x_r$: Clock-adjusted machine count for recipe $r$ (fractional values = underclocking).
   * $g_p$: Generator count for fuel profile $p$.
   * $y_i$: Net final output / AWESOME Sink surplus of item $i$ per minute.
-* **Objective** (one of three, each with the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
+* **Objective** (one of four; the first three also get the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
   * As much as possible: $\max \sum_{i} w_i y_i$, where $w_i$ are user weights. With several items this tends to put everything into one; set amounts for a mix.
   * Least electricity: $\min \sum_{r} \text{MW}_r x_r$
   * Least raw inputs: $\min$ of total raw resources extracted per minute, every resource counting the same and Water not counted.
+  * Most electricity: $\max \sum_{p} \text{MW}_p g_p - \sum_{r} \text{MW}_r x_r$, with no items asked for, no slack and no baseline power.
 
   The $-10^{-6} \cdot \text{MW}$ tie-breaker eliminates idle machines or wasted power on degenerate optima.
 * **Constraints:**
@@ -113,7 +115,7 @@ Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` fo
   3. **Electricity Balance with Slack ($\alpha$):**
      $$\sum_p \text{MW}_p g_p - (1 + \alpha) \sum_r \text{MW}_r x_r \ge -\text{BasePower}$$
   4. **Radioactive Waste Protection:**
-     If `allow_waste_storage == FALSE`, set upper bound $y_i \le 0$ for `Uranium Waste` and `Plutonium Waste`. This forces Nuclear setups to reprocess/sink Plutonium Fuel Rods (T8) or close the Ficsonium loop (T9).
+     If `allow_waste_storage == FALSE`, set upper bound $y_i \le 0$ (or the amount asked for) for everything the AWESOME Sink refuses: `Uranium Waste` and all it turns into (`Non-Fissile Uranium`, `Plutonium Pellet`, `Encased Plutonium Cell`, `Plutonium Waste`, `Ficsonium`, `Ficsonium Fuel Rod`), except Plutonium Fuel Rods. This forces Nuclear setups to reprocess/sink Plutonium Fuel Rods (T8) or close the Ficsonium loop (T9).
   5. **Target Amounts:** $y_i \ge \text{Amount}_i$ for every item with a set amount. If that cannot be met, a second solve finds the largest share of the targets that fits, and the API reports it.
 
 ### Process Map Builder (`build_process_graph()`)
@@ -141,7 +143,7 @@ The API has no login, so it treats every caller as a stranger: requests over 20 
 ### Endpoints
 
 #### `GET /health`
-Returns `{ "status": "ok", "recipes_loaded": 293 }`.
+Returns `{ "status": "ok", "recipes_loaded": 296 }`.
 
 #### `GET /metadata`
 Returns raw resource names and producible items with minimum unlock tier so the frontend dynamically filters dropdowns when the Tier changes:
@@ -149,7 +151,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 {
   "raw_resources": ["Iron Ore", "Copper Ore", "..."],
   "items": [{ "item": "Iron Ingot", "tier": 0 }, { "item": "Heavy Modular Frame", "tier": 5 }],
-  "recipe_count": 293,
+  "recipe_count": 296,
   "alt_count": 109
 }
 ```
@@ -178,7 +180,7 @@ Returns raw resource names and producible items with minimum unlock tier so the 
 }
 ```
 
-`resources` are nodes: `[impure, normal, pure]`, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+`resources` are nodes: `[impure, normal, pure]`, for Crude Oil optionally followed by three counts for wells, and a number of extractors for Water. `targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. For the most electricity, send `"max_power": true` with `resources` and none of those three; `headroom_mw` is then what is left for the grid (send `"power_slack": 0`). `"locked_recipes"` lists the ids of alternates not unlocked yet. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
 
 **Response Payload (`@serializer unboxedJSON`):**
 ```json
@@ -221,6 +223,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 
 ### UI Sections & Controls
 1. **Status:** shows when the solver has loaded. Settings are kept in `localStorage`.
+   * **Tabs:** "Make items" and "Max electricity". They share the tier and alternates, and each keeps its own nodes. Switching solves the tab you open. The electricity tab has no goals, headroom or baseline power, and its cards show what is left for the grid, generated, and used by the area.
 2. **Tier & Solver Controls:**
    * Tier selector dropdown (`Tier 0` through `Tier 9`). Changing Tier greys out target items (with the tier they need) and raw resources not yet unlocked. A folded checklist turns single alternate recipes off.
    * **Power Slack (%)** numeric input (default `5`).
@@ -231,6 +234,7 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
    * When nothing is maximized: use the least electricity, or the least raw inputs.
 4. **Available Resources Panel:**
    * Each row shows its total per minute from the extraction table above. Water is a number of Water Extractors; blank means no limit.
+   * "Use every node on the map" fills all rows with the map's own counts and gives the user's numbers back when switched off. Crude Oil has two rows, nodes and wells.
    * A "limit what I can use" switch, then one row per resource with the number of impure, normal and pure nodes, plus
 5. **Results Dashboard:**
    * **Power KPI Cards:** Consumed MW, Required MW (with slack), Generated MW (incl. base), Net Headroom MW.
@@ -242,13 +246,14 @@ Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tai
 ## 7. Phase 5 — Verification & Deployment Checklist
 
 ### Backend Smoke Tests
-1. Run `Rscript api/data/build_game_data.R` and verify 293 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
+1. Run `Rscript api/data/build_game_data.R` and verify 296 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
 2. Start `plumber.R` and verify:
    * `GET /health` returns `status: "ok"`.
    * `GET /metadata` returns 13 raw resources and tier-sorted items.
    * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (14.55/min through `Stitched Iron Plate (Alt)`, better than 11.19/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
    * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
-   * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms `Uranium Waste` net output equals `0`.
+   * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms nothing the AWESOME Sink refuses is left over.
+   * **Most electricity:** one normal Coal node at Tier 3 leaves 2,548.9 MW (40 generators, less a miner and 15 Water Extractors); one normal Crude Oil node at Tier 5 without alternates leaves 2,215.7 MW.
    * Tests A–C and the goals run with `Rscript api/tests/smoke_tests.R`.
 
 ### Deployment

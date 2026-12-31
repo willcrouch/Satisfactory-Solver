@@ -25,7 +25,8 @@ require(path.join(docs, "vendor", "highs-1.16.1", "highs.js"))().then((highs) =>
         const made = (item) => got.outputs.find((o) => o.item === item)?.rate_per_min ?? 0;
         ok = Object.entries(want.made).every(([item, rate]) => near(made(item), rate ?? 0));
         // Compare what the goal fixes: equally good plans may differ in the rest
-        if (Object.keys(request.maximize).length === 0) ok &&= request.minimize === "power" ? near(got.power.consumed_mw, want.consumed) : near(ore, want.ore);
+        if (request.max_power) ok = near(got.power.headroom_mw, want.left);
+        else if (Object.keys(request.maximize).length === 0) ok &&= request.minimize === "power" ? near(got.power.consumed_mw, want.consumed) : near(ore, want.ore);
       }
     } catch (error) { got = { status: "error", message: error.message }; ok = false; }
     count[got.status] = (count[got.status] ?? 0) + 1;

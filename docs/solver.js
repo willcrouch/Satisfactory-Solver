@@ -2,10 +2,13 @@
 // The same linear model as api/R/solver.R, solved in the browser with HiGHS.
 // Change one and change the other: api/tests/compare_page.R checks they agree.
 const SatisfactorySolver = (() => {
-  const WASTE_ITEMS = ["Uranium Waste", "Plutonium Waste"];
+  // The AWESOME Sink refuses these: Uranium Waste and all it turns into, except Plutonium Fuel Rods
+  const WASTE_ITEMS = ["Uranium Waste", "Non-Fissile Uranium", "Plutonium Pellet", "Encased Plutonium Cell",
+    "Plutonium Waste", "Ficsonium", "Ficsonium Fuel Rod"];
   const FREE_INPUT = "Water";   // not counted as an input, and only capped when a cap is given
   const CANNOT_MAKE = { status: "infeasible", share_possible: 0, message: "None of this can be made with these resources, power and recipes" };
-  const NODES = ["impure", "normal", "pure"];
+  const NO_POWER = { status: "infeasible", share_possible: 0, message: "These nodes cannot make more electricity than their own machines use" };
+  const NODES = ["impure", "normal", "pure", "impure well", "normal well", "pure well"];   // oil has both
   const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
   const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
   const MAX = 1e6;
@@ -24,7 +27,9 @@ const SatisfactorySolver = (() => {
       if (!(value >= 0 && value <= high)) throw new Error(`${name}: enter a number from 0 to ${high}.`);
     };
     const wanted = { ...r.targets, ...r.maximize };
-    if (Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
+    const firstGenerator = Math.min(...data.generators.map((g) => g.tier_unlocked));
+    if (r.max_power && r.tier < firstGenerator) throw new Error(`Tier ${r.tier} has no automated generators. They start at Tier ${firstGenerator}.`);
+    if (!r.max_power && Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
     for (const [name, value] of Object.entries(wanted)) {
       amount(value, name);
       const known = data.item_tiers.find((i) => i.item === name);
@@ -34,14 +39,16 @@ const SatisfactorySolver = (() => {
     for (const [name, nodes] of Object.entries(r.resources ?? {})) for (const n of [nodes].flat()) range(n, name, 10000);
     range(r.power_slack * 100, "Headroom", 1000);
     range(r.base_power, "Already on the grid", MAX);
-    if (r.base_power === 0 && r.tier < Math.min(...data.generators.map((g) => g.tier_unlocked)))
+    if (r.base_power === 0 && r.tier < firstGenerator)
       throw new Error(`Tier ${r.tier} has no automated generators, so enter the power you already have on the grid.`);
-    if (Object.keys(r.maximize).length > 0 && !r.resources)
+    if ((r.max_power || Object.keys(r.maximize).length > 0) && !r.resources)
       throw new Error("Making as much as possible needs at least one node.");
   }
 
   // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs",
-  //          resources {raw: [impure, normal, pure] nodes} (left out = none, except Water: a
+  //          max_power true for the most electricity left after the machines' own use (no items),
+  //          resources {raw: [impure, normal, pure] nodes, for Crude Oil optionally followed by
+  //          the same three for wells} (left out = none, except Water: a
   //          number of extractors, left out = no limit) or null for no limits, which counts
   //          on normal nodes, power_slack, base_power, allow_waste_storage, use_peak_power,
   //          locked_recipes [ids not unlocked yet]
@@ -77,7 +84,10 @@ const SatisfactorySolver = (() => {
 
     // Goal (the solver maximises, so anything minimised is negative)
     const cost = new Map([...recs.map((r) => [r.v, -TIE_BREAKER * r.mw]), ...gens.map((g) => [g.v, -TIE_BREAKER * g.power_mw])]);
-    if (Object.keys(maximize).length > 0) {
+    if (request.max_power) {
+      for (const r of recs) cost.set(r.v, -r.mw);
+      for (const g of gens) cost.set(g.v, g.power_mw);
+    } else if (Object.keys(maximize).length > 0) {
       for (const [item, weight] of Object.entries(maximize)) cost.set(y.get(item), weight);
     } else if (minimize === "inputs") {
       for (const l of inputs) cost.set(l.of.v, cost.get(l.of.v) - l.rate);
@@ -96,7 +106,7 @@ const SatisfactorySolver = (() => {
 
     const run = (objective, share) => highs.solve([
       "Maximize", ` goal: ${objective}`, "Subject To", ...rows.map((r) => " " + r), "Bounds", ` ${share}`, ...limits.map((l) => " " + l),
-      ...(request.allow_waste_storage ? [] : WASTE_ITEMS.filter((w) => y.has(w)).map((w) => ` ${y.get(w)} = 0`)),
+      ...(request.allow_waste_storage ? [] : WASTE_ITEMS.filter((w) => y.has(w) && !(w in maximize)).map((w) => ` ${y.get(w)} <= ${targets[w] ?? 0}`)),
       "End",
     ].join("\n"), { output_flag: false, time_limit: 20 });
 
@@ -126,7 +136,9 @@ const SatisfactorySolver = (() => {
     const outputs = items.map((item) => ({ item, rate_per_min: value(y.get(item)) }))
       .filter((o) => o.rate_per_min > ACTIVE_TOL)
       .sort((a, b) => asked(b.item) - asked(a.item) || b.rate_per_min - a.rate_per_min);
-    if (Object.keys(targets).length === 0 && !outputs.some((o) => asked(o.item))) return CANNOT_MAKE;
+    if (request.max_power) {
+      if (generated - consumed < 0.01) return NO_POWER;
+    } else if (Object.keys(targets).length === 0 && !outputs.some((o) => asked(o.item))) return CANNOT_MAKE;
 
     return {
       status: "optimal",

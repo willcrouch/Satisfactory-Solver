@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-version="6d7fc4821e">
+<html lang="en" data-version="16fb09275d">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,11 +7,11 @@
   <meta name="referrer" content="no-referrer">
   <title>Satisfactory Solver</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23e8833a'/%3E%3Cpath d='M3 12V7l3 2V7l3 2V4h4v8z' fill='%231d2125'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="styles.css?v=6d7fc4821e">
+  <link rel="stylesheet" href="styles.css?v=16fb09275d">
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js" integrity="sha384-TxQHtmX41zT7+Usuq2Lc2q3Scx8O5jnvSSzQp9Gc4i6ikEsihcZ8gi3eLehP3b5F" crossorigin="anonymous"></script>
   <script defer src="vendor/highs-1.16.1/highs.js"></script>
-  <script defer src="solver.js?v=6d7fc4821e"></script>
-  <script defer src="app.js?v=6d7fc4821e"></script>
+  <script defer src="solver.js?v=16fb09275d"></script>
+  <script defer src="app.js?v=16fb09275d"></script>
 </head>
 <body>
   <header class="top">
@@ -22,6 +22,11 @@
 
   <main>
     <form id="controls" class="controls" autocomplete="off">
+      <fieldset class="tabs" aria-label="What to plan">
+        <label><input type="radio" name="tab" value="items" checked> Make items</label>
+        <label><input type="radio" name="tab" value="power"> Max electricity</label>
+      </fieldset>
+
       <section>
         <label class="heading" for="tier">What you have unlocked</label>
         <select id="tier"></select>
@@ -37,9 +42,9 @@
         </details>
       </section>
 
-      <section>
+      <section id="goal-section">
         <h2>What to make</h2>
-        <div id="goals"></div>
+        <fieldset id="goals"></fieldset>
         <button type="button" class="quiet" id="add-goal">Add another item</button>
         <fieldset id="minimize" class="choice">
           <legend>While using the least</legend>
@@ -51,23 +56,24 @@
 
       <section>
         <h2>Raw resources</h2>
-        <label class="check"><input type="checkbox" id="limited"> Limit what I can use</label>
+        <label class="check" id="limited-row"><input type="checkbox" id="limited"> Limit what I can use</label>
         <p class="hint" id="resource-hint"></p>
-        <div id="resource-panel" hidden>
+        <fieldset id="resource-panel" hidden>
+          <label class="check"><input type="checkbox" id="whole-map"> Use every node on the map</label>
           <div class="presets" id="presets"></div>
           <div class="resources" id="resources"></div>
           <p class="hint" id="rates-hint"></p>
-        </div>
+        </fieldset>
       </section>
 
       <section>
         <h2>Power</h2>
-        <div class="pair">
+        <fieldset class="pair" id="grid">
           <label for="slack">Headroom</label>
           <span class="unit"><input id="slack" type="number" min="0" max="1000" step="any" value="5"><span>%</span></span>
           <label for="base">Already on the grid</label>
           <span class="unit"><input id="base" type="number" min="0" max="1000000" step="any" value="0"><span>MW</span></span>
-        </div>
+        </fieldset>
         <label class="check"><input type="checkbox" id="peak"> Plan for peak draw, not average</label>
         <label class="check"><input type="checkbox" id="waste"> Allow nuclear waste to be stored</label>
       </section>
@@ -76,7 +82,7 @@
     </form>
 
     <div class="results" id="results" aria-live="polite">
-      <p class="message" id="message">Pick an item and an amount, then solve.</p>
+      <p class="message" id="message">Fill in the form, then solve.</p>
 
       <div id="answer" hidden>
         <dl class="kpis" id="kpis"></dl>
@@ -102,7 +108,7 @@
           <pre class="map-text" id="map-text" tabindex="0" hidden></pre>
         </section>
 
-        <section><h2>Machines</h2><div class="scroll"><table id="machines"></table></div></section>
+        <section id="machines-section"><h2>Machines</h2><div class="scroll"><table id="machines"></table></div></section>
         <section id="generators-section"><h2>Generators</h2><div class="scroll"><table id="generators"></table></div></section>
       </div>
     </div>

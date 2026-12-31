@@ -5,9 +5,11 @@ library(ROI)
 library(ROI.plugin.highs)
 library(slam)
 
-WASTE_ITEMS <- c("Uranium Waste", "Plutonium Waste")
+# The AWESOME Sink refuses these: Uranium Waste and all it turns into, except Plutonium Fuel Rods
+WASTE_ITEMS <- c("Uranium Waste", "Non-Fissile Uranium", "Plutonium Pellet", "Encased Plutonium Cell",
+                 "Plutonium Waste", "Ficsonium", "Ficsonium Fuel Rod")
 FREE_INPUT  <- "Water"   # not counted as an input, and only capped when a cap is given
-NODES       <- c("impure", "normal", "pure")
+NODES       <- c("impure", "normal", "pure", "impure well", "normal well", "pure well")   # oil has both
 ACTIVE_TOL  <- 1e-4   # anything smaller is solver noise
 TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 
@@ -16,14 +18,16 @@ TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
 # minimize:  "power" (MW used) or "inputs" (raw resources per minute, water aside);
 #            applies when nothing is maximized
 # resources: named list, nodes you can use as c(impure, normal, pure) for each raw
-#            resource (left out = none) and a number of extractors for Water (left out =
+#            resource, for Crude Oil optionally followed by wells (left out = none) and a number of extractors for Water (left out =
 #            no limit), or NULL for no limits at all, which counts on normal nodes
 # locked_recipes: ids of recipes not unlocked yet
+# max_power: TRUE for the most electricity left after the machines' own use, from the
+#            resources given; targets and maximize stay empty
 solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
                           maximize = list(), minimize = c("power", "inputs"),
                           power_slack = 0.05, base_power = 0,
                           allow_waste_storage = FALSE, use_peak_power = FALSE,
-                          locked_recipes = character(0)) {
+                          locked_recipes = character(0), max_power = FALSE) {
   minimize <- match.arg(minimize)
 
   recs <- game_data$recipes[game_data$recipes$tier_unlocked <= tier &
@@ -62,7 +66,8 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
     given <- unlist(resources[[ext$item[k]]])
     if (is.na(node[k])) return(given %||% Inf)
     if (is.null(resources)) return(if (node[k] == "normal") Inf else 0)
-    if (is.null(given)) 0 else given[match(node[k], NODES)]
+    at <- match(node[k], NODES)
+    if (at > length(given)) 0 else given[at]
   }, numeric(1))
 
   # --- Targets: net output >= share * amount ---
@@ -87,7 +92,10 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   obj <- numeric(n_vars)
   obj[idx_x] <- -TIE_BREAKER * recs$power_mw
   obj[idx_g] <- -TIE_BREAKER * gens$power_mw
-  if (length(weights) > 0) {
+  if (max_power) {
+    obj[idx_x] <- -recs$power_mw
+    obj[idx_g] <- gens$power_mw
+  } else if (length(weights) > 0) {
     obj[idx_y[match(names(weights), items)]] <- unname(weights)
   } else if (minimize == "power") {
     obj[idx_x] <- -recs$power_mw
@@ -96,10 +104,12 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
     obj[j] <- obj[j] - inputs$rate_per_min
   }
 
-  # --- Nuclear waste may not pile up unless storage is allowed ---
+  # --- Nuclear waste may not pile up unless storage is allowed, past what was asked for ---
   ub <- rep(Inf, n_vars)
   ub[idx_x[match(ext$recipe_id, recs$recipe_id)]] <- nodes
-  if (!allow_waste_storage) ub[idx_y[items %in% WASTE_ITEMS]] <- 0
+  waste <- items[items %in% WASTE_ITEMS]
+  if (!allow_waste_storage)
+    ub[idx_y[match(waste, items)]] <- ifelse(waste %in% names(weights), Inf, ifelse(waste %in% names(amounts), amounts[waste], 0))
 
   solve_for <- function(objective, min_share) {
     lb <- rep(0, n_vars)
@@ -152,7 +162,10 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   gens$mw <- gens$machines * gens$power_mw
   outs <- data.frame(item = items, rate_per_min = v[idx_y])
   outs <- outs[outs$rate_per_min > ACTIVE_TOL, ]
-  if (n_t == 0 && !any(outs$item %in% names(weights))) return(cannot_make())
+  if (max_power) {
+    if (generated - consumed < 0.01)
+      return(cannot_make("These nodes cannot make more electricity than their own machines use"))
+  } else if (n_t == 0 && !any(outs$item %in% names(weights))) return(cannot_make())
   outs <- outs[order(!outs$item %in% c(names(amounts), names(weights)), -outs$rate_per_min), ]  # asked-for items first
 
   graph <- build_process_graph(recs, gens, outs, rec_io, gen_io)
@@ -184,9 +197,8 @@ solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(
   )
 }
 
-cannot_make <- function() {
-  list(status = "infeasible", share_possible = 0,
-       message = "None of this can be made with these resources, power and recipes")
+cannot_make <- function(why = "None of this can be made with these resources, power and recipes") {
+  list(status = "infeasible", share_possible = 0, message = why)
 }
 
 # Turns an active solution into nodes, edges and a Mermaid flowchart. Each

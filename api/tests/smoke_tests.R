@@ -27,7 +27,7 @@ check_books <- function(r, resources, slack = 0.05) {
   e <- merge(e, gd$recipe_io)
   if (!is.null(resources)) {
     have <- mapply(function(item, node) {
-      if (is.na(node)) resources[[item]] %||% Inf else (resources[[item]] %||% c(0, 0, 0))[match(node, NODES)]
+      if (is.na(node)) resources[[item]] %||% Inf else c(resources[[item]], rep(0, 6))[match(node, NODES)]
     }, e$item, e$node)
     check("no more extractors than nodes", all(e$machines <= have + 1e-3))
   } else {
@@ -85,13 +85,15 @@ cat("\nTest C: Tier 8 nuclear waste guard\n")
 res <- setNames(rep(list(c(0, 8, 0)), 12), setdiff(gd$raw_resources, "Water"))
 res[["Nitrogen Gas"]] <- c(0, 0, 16)
 res[["Uranium"]] <- nodes(200)
-res[c("Coal", "Crude Oil")] <- NULL   # nothing else to burn, so the power has to be nuclear
+res[["Coal"]] <- NULL                  # hardly anything else to burn, so most power has to be nuclear;
+res[["Crude Oil"]] <- c(1, 0, 0)       # some oil, for the steel that Plutonium Fuel Rods need
 c1 <- solve_factory(gd, 8, res, maximize = list("Computer" = 1, "Iron Plate" = 0.01))
 show(c1)
 check_books(c1, res)
 check("a nuclear plant runs", any(grepl("^Nuclear", c1$generators$name)))
-check("Uranium Waste net output is 0", made(c1, "Uranium Waste") == 0)
-check("Plutonium Waste net output is 0", made(c1, "Plutonium Waste") == 0)
+check("nothing the AWESOME Sink refuses is left over", !any(c1$outputs$item %in% WASTE_ITEMS))
+pu <- solve_factory(gd, 8, targets = list("Plutonium Pellet" = 10))
+check("pellets can still be asked for, and stop at the amount", abs(made(pu, "Plutonium Pellet") - 10) < 0.01)
 
 ore <- function(r) sum(r$inputs$rate_per_min[r$inputs$item != "Water"])
 hmf <- list("Heavy Modular Frame" = 200)
@@ -131,6 +133,48 @@ miners <- w$machines[grepl("Iron Ore", w$machines$name), ]
 for (k in seq_len(nrow(miners))) cat(sprintf("  %s: %.2f, %.1f MW\n", miners$name[k], miners$machines[k], miners$mw_used[k]))
 check("all 8 iron nodes are used, one miner each", abs(sum(miners$machines) - 8) < 1e-3)
 check("they give 4,200 a minute", abs(w$inputs$rate_per_min[w$inputs$item == "Iron Ore"] - 4200) < 0.1)
+
+cat("\nMost electricity from a set of nodes\n")
+alts <- gd$recipes$recipe_id[gd$recipes$is_alternate]
+left <- function(r) r$power$headroom_mw
+net  <- function(tier, res, ...) {
+  r <- solve_factory(gd, tier, res, power_slack = 0, max_power = TRUE, ...)
+  if (r$status == "optimal") { show(r); cat(sprintf("  left for the grid: %.1f MW\n", left(r))); check_books(r, res, slack = 0) }
+  r
+}
+# By hand: 600 coal burns in 40 generators (3000 MW), less 1 miner and 15 Water Extractors
+coal <- net(3, list("Coal" = c(0, 1, 0)))
+check("a normal coal node leaves 2,548.9 MW", abs(left(coal) - (3000 - 151.0988 - 300)) < 0.01)
+# By hand: 300 oil makes 200 fuel in 5 refineries and burns in 10 generators (2500 MW)
+oil <- net(5, list("Crude Oil" = c(0, 1, 0)), locked_recipes = alts)
+check("a normal oil node leaves 2,215.7 MW without alternates", abs(left(oil) - (2500 - 134.31 - 150)) < 0.01)
+oil_alt <- net(5, list("Crude Oil" = c(0, 1, 0)))
+check("alternates make more of it", left(oil_alt) > left(oil))
+turbo <- net(6, list("Crude Oil" = c(0, 1, 0), "Coal" = c(0, 1, 0), "Sulfur" = c(0, 1, 0)))
+check("coal and sulfur on top make more than each part alone", left(turbo) > left(oil_alt) + left(coal))
+check("Water Extractors can be the limit",
+      left(net(3, list("Coal" = c(0, 1, 0), "Water" = 3))) < left(coal) / 4)
+check("iron alone makes none, and says so", grepl("cannot make more electricity", net(5, list("Iron Ore" = c(0, 1, 0)))$message))
+nuke <- setNames(rep(list(c(0, 2, 0)), 12), setdiff(gd$raw_resources, "Water"))
+kept <- net(8, nuke, allow_waste_storage = TRUE)
+none <- net(8, nuke)
+check("nothing the AWESOME Sink refuses is left without storage", !any(none$outputs$item %in% WASTE_ITEMS))
+check("nuclear still pays its way at Tier 9", any(grepl("^Nuclear", net(9, nuke)$generators$name)))
+check("storing waste never gives less", left(kept) >= left(none) - 0.01)
+
+cat("\nOil wells\n")
+wells <- list("Crude Oil" = c(10, 12, 8, 8, 6, 4))   # every one on the map: 9,900 from nodes, 2,700 from wells
+oil_in <- function(tier) {
+  r <- solve_factory(gd, tier, wells, power_slack = 0, max_power = TRUE)
+  check_books(r, wells, slack = 0)
+  r$inputs$rate_per_min[r$inputs$item == "Crude Oil"]
+}
+check("Tier 8 pumps all 12,600", abs(oil_in(8) - 12600) < 0.1)
+check("Tier 7 only the 9,900 from nodes", abs(oil_in(7) - 9900) < 0.1)
+w9 <- gd$recipes[gd$recipes$building == "Well Extractor", ]
+map_mw <- sum(w9$power_mw[match(c("ext_nitrogen_impure", "ext_nitrogen_normal", "ext_nitrogen_pure", "ext_oilwell_impure",
+                                  "ext_oilwell_normal", "ext_oilwell_pure"), w9$recipe_id)] * c(2, 7, 36, 8, 6, 4))
+check("all wells on the map draw what their 9 pressurizers do", abs(map_mw - 9 * 503.66) < 0.1)
 
 cat("\nElectricity path\n")
 for (r in list(a, b, c1)) {

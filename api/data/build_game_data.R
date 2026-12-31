@@ -207,9 +207,11 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
   # One recipe per kind of node, so the machine count is the number of nodes used.
   # Every tier counts on Miner Mk.3. Ore, oil and nitrogen run at 250% clock speed, where a machine draws
   # 2.5^1.321929 times its normal power (Miner Mk.3 45 MW, Oil Extractor 40 MW).
-  # Well extractors draw nothing themselves: the pressurizer's power is spread
-  # over the gas at 150 MW per 120/min. Water Extractors run at 100%.
-  at_250 <- 2.5^1.321929
+  # Well extractors draw nothing themselves. Their well's pressurizer (150 MW) is spread over what
+  # the map's wells give at 250%: 12,000/min from 6 nitrogen wells, 2,700/min from 3 oil wells
+  # (satisfactory.wiki.gg/wiki/Resource_Well). Water Extractors run at 100%.
+  at_250  <- 2.5^1.321929
+  well_mw <- 150 * at_250 * c("Nitrogen Gas" = 6 / 12000, "Crude Oil" = 3 / 2700)   # per unit a minute
   extractors <- tribble(
     ~building,         ~node,         ~rate_per_min, ~power_mw,
     "Miner Mk.3",           "impure",      300,           45 * at_250,
@@ -218,9 +220,9 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
     "Oil Extractor",   "impure",      150,           40 * at_250,
     "Oil Extractor",   "normal",      300,           40 * at_250,
     "Oil Extractor",   "pure",        600,           40 * at_250,
-    "Well Extractor",  "impure",      75,            75 * 150 / 120,
-    "Well Extractor",  "normal",      150,           150 * 150 / 120,
-    "Well Extractor",  "pure",        300,           300 * 150 / 120,
+    "Well Extractor",  "impure",      75,            NA,
+    "Well Extractor",  "normal",      150,           NA,
+    "Well Extractor",  "pure",        300,           NA,
     "Water Extractor", NA_character_, 120,           20
   )
   raw_spec <- tribble(
@@ -237,13 +239,16 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
     "ext_sam",       "SAM",          "Miner Mk.3",           1,
     "ext_water",     "Water",        "Water Extractor", 3,
     "ext_oil",       "Crude Oil",    "Oil Extractor",   5,
+    "ext_oilwell",   "Crude Oil",    "Well Extractor",  8,
     "ext_nitrogen",  "Nitrogen Gas", "Well Extractor",  8
   )
   ext_spec <- raw_spec %>%
     left_join(extractors, by = "building", relationship = "many-to-many") %>%
     mutate(
       recipe_id = ifelse(is.na(node), id, paste(id, node, sep = "_")),
-      name      = ifelse(is.na(node), item, sprintf("%s, %s node", item, node))
+      power_mw  = ifelse(building == "Well Extractor", rate_per_min * well_mw[item], power_mw),
+      name      = ifelse(is.na(node), item, sprintf("%s, %s %s", item, node, ifelse(id == "ext_oilwell", "well", "node"))),
+      node      = ifelse(id == "ext_oilwell", paste(node, "well"), node)   # counted apart from oil nodes
     )
 
   ext_recipes <- ext_spec %>%
@@ -309,7 +314,7 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
 
   # Seed raw extracted items
   for (k in seq_len(nrow(ext_spec))) {
-    item_tier[ext_spec$item[k]] <- ext_spec$tier_unlocked[k]
+    item_tier[ext_spec$item[k]] <- min(item_tier[ext_spec$item[k]], ext_spec$tier_unlocked[k])
   }
 
   # Fixed-point relaxation: item tier = min over producing recipes of max(recipe_tier, input_tiers)
@@ -357,7 +362,7 @@ build_game_data <- function(docs_path = "data/en-US.json", out_rds = "data/game_
       tier = unname(item_tier[item_tier <= 9]),
       stringsAsFactors = FALSE
     ) %>% arrange(tier, item),
-    raw_resources = raw_spec$item
+    raw_resources = unique(raw_spec$item)
   )
 
   saveRDS(game_data, out_rds)
