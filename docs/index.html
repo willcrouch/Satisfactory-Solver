@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/mermaid@13.0.0/; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Satisfactory Solver</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23e8833a'/%3E%3Cpath d='M3 12V7l3 2V7l3 2V4h4v8z' fill='%231d2125'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/mermaid@13.0.0/dist/mermaid.min.js" integrity="sha384-TxQHtmX41zT7+Usuq2Lc2q3Scx8O5jnvSSzQp9Gc4i6ikEsihcZ8gi3eLehP3b5F" crossorigin="anonymous"></script>
+  <script defer src="vendor/highs-1.16.1/highs.js"></script>
+  <script defer src="solver.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Satisfactory Solver</h1>
+    <p class="status"><span class="dot" id="dot"></span><span id="status">Loading the solver</span></p>
+  </header>
+
+  <main>
+    <form id="controls" class="controls" autocomplete="off">
+      <section>
+        <label class="heading" for="tier">What you have unlocked</label>
+        <select id="tier"></select>
+        <p class="hint">Buildings and recipes above this tier are left out. Every alternate recipe within it counts as found.</p>
+      </section>
+
+      <section>
+        <h2>What to make</h2>
+        <div id="goals"></div>
+        <button type="button" class="quiet" id="add-goal">Add another item</button>
+        <fieldset id="minimize" class="choice">
+          <legend>While using the least</legend>
+          <label><input type="radio" name="minimize" value="power" checked> Electricity</label>
+          <label><input type="radio" name="minimize" value="inputs"> Raw inputs</label>
+        </fieldset>
+        <p class="hint" id="goal-hint"></p>
+      </section>
+
+      <section>
+        <h2>Raw resources</h2>
+        <label class="check"><input type="checkbox" id="limited"> Limit what I can use</label>
+        <p class="hint" id="resource-hint"></p>
+        <div id="resource-panel" hidden>
+          <div class="presets" id="presets"></div>
+          <div class="resources" id="resources"></div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Power</h2>
+        <div class="pair">
+          <label for="slack">Headroom</label>
+          <span class="unit"><input id="slack" type="number" min="0" max="1000" step="any" value="5"><span>%</span></span>
+          <label for="base">Already on the grid</label>
+          <span class="unit"><input id="base" type="number" min="0" max="1000000" step="any" value="0"><span>MW</span></span>
+        </div>
+        <label class="check"><input type="checkbox" id="peak"> Plan for peak draw, not average</label>
+        <label class="check"><input type="checkbox" id="waste"> Allow nuclear waste to be stored</label>
+      </section>
+
+      <div class="go"><button type="submit" id="solve" disabled>Solve</button></div>
+    </form>
+
+    <div class="results" id="results" aria-live="polite">
+      <p class="message" id="message">Pick an item and an amount, then solve.</p>
+
+      <div id="answer" hidden>
+        <dl class="kpis" id="kpis"></dl>
+
+        <div class="flows">
+          <section><h2>Comes out</h2><table id="outputs"></table></section>
+          <section><h2>Goes in</h2><table id="inputs"></table></section>
+        </div>
+
+        <section>
+          <div class="bar">
+            <h2>Process map</h2>
+            <div class="tools">
+              <button type="button" class="quiet" id="zoom-out" aria-label="Zoom out">−</button>
+              <button type="button" class="quiet" id="zoom-in" aria-label="Zoom in">+</button>
+              <button type="button" class="quiet" id="zoom-fit">Fit</button>
+              <button type="button" class="quiet" id="toggle-text" aria-pressed="false">Text view</button>
+              <button type="button" class="quiet" id="copy-map">Copy Mermaid</button>
+            </div>
+          </div>
+          <div class="map" id="map" tabindex="0" role="img" aria-label="Process map"></div>
+          <pre class="map-text" id="map-text" tabindex="0" hidden></pre>
+        </section>
+
+        <section><h2>Machines</h2><div class="scroll"><table id="machines"></table></div></section>
+        <section id="generators-section"><h2>Generators</h2><div class="scroll"><table id="generators"></table></div></section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

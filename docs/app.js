@@ -1,0 +1,317 @@
+"use strict";
+
+const STORE = "satisfactory-solver";
+const PRESETS = {
+  "Starter T3": { "Iron Ore": 240, "Copper Ore": 120, "Limestone": 120, "Coal": 120 },
+  "Midgame T6": { "Iron Ore": 1200, "Copper Ore": 300, "Limestone": 600, "Coal": 600, "Crude Oil": 300 },
+  "Endgame T9": {
+    "Iron Ore": 6000, "Copper Ore": 3000, "Limestone": 3000, "Coal": 3000, "Caterium Ore": 1200, "Raw Quartz": 1200,
+    "Sulfur": 1200, "Bauxite": 1200, "Uranium": 300, "SAM": 600, "Crude Oil": 1800, "Nitrogen Gas": 1200,
+  },
+};
+
+const $ = (id) => document.getElementById(id);
+// All item and recipe text goes through textContent, never innerHTML
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const num = (x, digits = 1) =>
+  x.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: x !== 0 && Math.abs(x) < 0.1 ? 4 : digits });
+
+// ---------------------------------------------------------------- state
+const state = Object.assign({
+  tier: 4, goals: [{ item: "Motor", how: "amount", value: 10 }], minimize: "power",
+  limited: false, resources: {}, slack: 5, base: 0, peak: false, waste: false,
+}, load());
+let highs = null;     // the HiGHS solver, once loaded
+let data = null;      // game_data.json: recipes, generators, item tiers
+let capped = [];      // raw resources that can be limited
+let answer = null;    // last successful solve
+let zoom = 1;
+
+function load() {
+  try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch { return {}; }
+}
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* private window: nothing to keep */ }
+}
+function changed() {
+  save();
+  if (answer) $("results").classList.add("stale");
+}
+
+// ---------------------------------------------------------------- start
+async function start() {
+  try {
+    [data, highs] = await Promise.all([
+      fetch("game_data.json").then((r) => { if (!r.ok) throw new Error("game data: " + r.status); return r.json(); }),
+      loadSolver(),
+    ]);
+  } catch (error) {
+    console.error(error);
+    setStatus("off", "Not loaded");
+    say("The solver did not load. Reload the page; if that does not help, try another browser.", true);
+    return;
+  }
+  capped = data.raw_resources.filter((name) => name !== SatisfactorySolver.FREE_INPUT);
+  setStatus("on", "Solver ready");
+  $("solve").disabled = false;
+  render();
+}
+// highs.js names its loader "Module"
+const loadSolver = () => Module({ locateFile: (file) => "vendor/highs-1.16.1/" + file });
+
+function setStatus(kind, text) {
+  $("dot").className = "dot " + kind;
+  $("status").textContent = text;
+}
+function say(text, bad = false) {
+  $("message").textContent = text;
+  $("message").className = bad ? "message bad" : "message";
+  $("message").hidden = !text;
+}
+
+// ---------------------------------------------------------------- controls
+const itemsAtTier = () =>
+  data.item_tiers.filter((i) => i.tier <= state.tier && !data.raw_resources.includes(i.item))
+    .map((i) => i.item).sort((a, b) => a.localeCompare(b));
+const tierOf = (name) => data.item_tiers.find((i) => i.item === name)?.tier ?? 0;
+const maximizing = () => state.goals.some((g) => g.how === "max");
+
+function render() {
+  const items = itemsAtTier();
+  for (const g of state.goals) if (!items.includes(g.item)) g.item = items.includes("Motor") ? "Motor" : items[0];
+
+  const maxRows = state.goals.filter((g) => g.how === "max").length;
+  $("goals").replaceChildren(...state.goals.map((g, i) => goalRow(g, i, items, maxRows)));
+
+  const max = maxRows > 0;
+  $("minimize").disabled = max;
+  $("goal-hint").textContent = maxRows > 1
+    ? "Weights say how much each item is worth. The solver may put everything into the best one, so set amounts if you need a mix."
+    : max ? "Amounts are met first, then the rest goes into the item you want most of."
+      : "Leftover by-products are allowed.";
+
+  $("limited").checked = state.limited || max;
+  $("limited").disabled = max;
+  $("resource-panel").hidden = !$("limited").checked;
+  $("resource-hint").textContent = max
+    ? "Making as much as possible needs limits. Blank means none. Water is never limited; it only costs pump electricity."
+    : state.limited ? "Per minute. Blank means none. Water is never limited; it only costs pump electricity."
+      : "No limits: the answer tells you what you need.";
+  $("resources").replaceChildren(...capped.flatMap((name) => {
+    const locked = tierOf(name) > state.tier;
+    const input = el("input", { type: "number", min: 0, max: 1000000, step: "any", id: "r-" + name.replace(/\W/g, ""), value: state.resources[name] ?? "", disabled: locked, placeholder: locked ? `Tier ${tierOf(name)}` : "0" });
+    input.addEventListener("input", () => { state.resources[name] = input.value; changed(); });
+    return [el("label", { htmlFor: input.id, textContent: name }), input];
+  }));
+}
+
+function goalRow(g, index, items, maxRows) {
+  const item = el("select", { ariaLabel: "Item" }, ...items.map((name) => el("option", { value: name, textContent: name })));
+  item.value = g.item;
+  item.addEventListener("change", () => { g.item = item.value; changed(); });
+
+  const remove = el("button", { type: "button", className: "quiet", textContent: "Remove", disabled: state.goals.length === 1 });
+  remove.addEventListener("click", () => { state.goals.splice(index, 1); changed(); render(); });
+
+  const how = el("select", { ariaLabel: "How much" },
+    el("option", { value: "amount", textContent: "This many per minute" }),
+    el("option", { value: "max", textContent: "As many as possible" }));
+  how.value = g.how;
+  how.addEventListener("change", () => { g.how = how.value; if (g.how === "max") g.value = 1; changed(); render(); });
+
+  const needsValue = g.how === "amount" || maxRows > 1;
+  const value = el("input", { type: "number", min: 0, max: 1000000, step: "any", value: g.value, ariaLabel: g.how === "max" ? "Weight" : "Amount per minute" });
+  value.addEventListener("input", () => { g.value = value.value; changed(); });
+
+  return el("div", { className: "goal" }, item, remove,
+    el("div", { className: needsValue ? "how" : "how alone" }, how, ...(needsValue ? [value] : [])));
+}
+
+function setUp() {
+  $("tier").append(...Array.from({ length: 10 }, (_, t) => el("option", { value: t, textContent: "Tier " + t })));
+  $("tier").value = state.tier;
+  $("slack").value = state.slack;
+  $("base").value = state.base;
+  $("peak").checked = state.peak;
+  $("waste").checked = state.waste;
+  for (const radio of document.getElementsByName("minimize")) {
+    radio.checked = radio.value === state.minimize;
+    radio.addEventListener("change", () => { state.minimize = radio.value; changed(); });
+  }
+  $("tier").addEventListener("change", () => { state.tier = Number($("tier").value); changed(); if (data) render(); });
+  $("limited").addEventListener("change", () => { state.limited = $("limited").checked; changed(); render(); });
+  for (const id of ["slack", "base"]) $(id).addEventListener("input", () => { state[id] = $(id).value; changed(); });
+  for (const id of ["peak", "waste"]) $(id).addEventListener("change", () => { state[id] = $(id).checked; changed(); });
+  $("add-goal").addEventListener("click", () => {
+    if (!data) return;
+    const free = itemsAtTier().find((name) => !state.goals.some((g) => g.item === name));
+    if (free) state.goals.push({ item: free, how: "amount", value: 10 });
+    changed(); render();
+  });
+
+  const preset = (name, amounts) => {
+    const button = el("button", { type: "button", className: "quiet", textContent: name });
+    button.addEventListener("click", () => { state.resources = { ...amounts }; changed(); render(); });
+    return button;
+  };
+  $("presets").append(...Object.entries(PRESETS).map(([name, amounts]) => preset(name, amounts)), preset("Clear all", {}));
+
+  $("controls").addEventListener("submit", (event) => { event.preventDefault(); solve(); });
+  $("zoom-in").addEventListener("click", () => setZoom(zoom * 1.25));
+  $("zoom-out").addEventListener("click", () => setZoom(zoom / 1.25));
+  $("zoom-fit").addEventListener("click", () => setZoom(fitZoom()));
+  $("toggle-text").addEventListener("click", () => {
+    const text = $("map-text").hidden;
+    $("map-text").hidden = !text;
+    $("map").hidden = text;
+    $("toggle-text").setAttribute("aria-pressed", text);
+  });
+  $("copy-map").addEventListener("click", async () => {
+    let label = "Copied";
+    try { await navigator.clipboard.writeText(answer.mermaid); } catch { label = "Copy blocked"; }
+    $("copy-map").textContent = label;
+    setTimeout(() => { $("copy-map").textContent = "Copy Mermaid"; }, 1500);
+  });
+}
+
+// ---------------------------------------------------------------- solving
+function buildRequest() {
+  const targets = {}, maximize = {};
+  for (const g of state.goals) {
+    const group = g.how === "max" ? maximize : targets;
+    if (g.item in targets || g.item in maximize) throw new Error(`${g.item} is listed twice.`);
+    group[g.item] = Number(g.value);
+    if (!(group[g.item] > 0)) throw new Error(`Enter an amount above 0 for ${g.item}.`);
+  }
+  const request = {
+    tier: state.tier, targets, maximize, minimize: state.minimize, resources: null, power_slack: Number(state.slack) / 100, base_power: Number(state.base),
+    allow_waste_storage: state.waste, use_peak_power: state.peak,
+  };
+  if (state.limited || maximizing()) {
+    request.resources = Object.fromEntries(capped
+      .filter((name) => tierOf(name) <= state.tier && Number(state.resources[name]) > 0)
+      .map((name) => [name, Number(state.resources[name])]));
+    if (Object.keys(request.resources).length === 0) throw new Error("Enter at least one raw resource amount.");
+  }
+  return request;
+}
+
+async function solve() {
+  $("solve").disabled = true;
+  $("solve").textContent = "Solving";
+  try {
+    await new Promise((done) => setTimeout(done));   // let the button repaint first
+    const result = SatisfactorySolver.solve(highs, data, buildRequest());
+    if (result.status !== "optimal") throw new Error(result.message);
+    answer = result;
+    say("");
+    await showAnswer();
+  } catch (error) {
+    answer = null;
+    $("answer").hidden = true;
+    say(error.message || "The solver hit an error. Try a different setup.", true);
+    if (error instanceof WebAssembly.RuntimeError) highs = await loadSolver();   // a crashed solver cannot be reused
+  }
+  $("solve").disabled = false;
+  $("solve").textContent = "Solve";
+}
+
+// ---------------------------------------------------------------- results
+async function showAnswer() {
+  const p = answer.power;
+  const kpi = (name, mw) => el("div", {}, el("dt", { textContent: name }), el("dd", { textContent: num(mw) + " MW" }));
+  $("kpis").replaceChildren(
+    kpi("Power used", p.consumed_mw),
+    kpi(`Needed with ${num(p.slack_pct, 0)}% headroom`, p.required_with_slack),
+    kpi(p.base_power_mw > 0 ? "Generated, plus grid" : "Generated", p.generated_mw + p.base_power_mw),
+    kpi("Spare", p.headroom_mw));
+
+  const asked = new Set(state.goals.map((g) => g.item));
+  const rates = (id, rows, note) => $(id).replaceChildren(
+    el("thead", {}, el("tr", {}, el("th", { textContent: "Item" }), el("th", { className: "num", textContent: "Per minute" }))),
+    el("tbody", {}, ...rows.map((r) => el("tr", { className: asked.has(r.item) ? "asked" : "" },
+      el("td", { textContent: r.item + note(r.item) }), el("td", { className: "num", textContent: num(r.rate_per_min) })))));
+  rates("outputs", answer.outputs, (item) => (asked.has(item) ? "" : " (left over)"));
+  rates("inputs", [...answer.inputs].sort((a, b) => b.rate_per_min - a.rate_per_min), () => "");
+
+  table("machines", answer.machines, [
+    ["Recipe", (m) => m.name.replace(/ \(Alt\)$/, ""), (m) => (m.is_alternate ? [el("span", { className: "alt", textContent: "ALT" })] : [])],
+    ["Building", (m) => m.building], ["Exact", (m) => m.machines, 2],
+    ["Build", (m) => Math.ceil(m.machines - 1e-3), 0], ["MW", (m) => m.mw_used, 1],
+  ]);
+  $("generators-section").hidden = answer.generators.length === 0;
+  table("generators", answer.generators, [
+    ["Generator", (g) => g.name], ["Exact", (g) => g.machines, 2],
+    ["Build", (g) => Math.ceil(g.machines - 1e-3), 0], ["MW", (g) => g.mw_generated, 1],
+  ]);
+
+  const names = Object.fromEntries(answer.nodes.map((n) => [n.id, n.type === "output" ? "Output" : n.name]));
+  $("map-text").textContent = answer.edges
+    .map((e) => `${(num(e.rate) + "/m").padStart(12)} ${e.item}:  ${names[e.from]} → ${names[e.to]}`).join("\n");
+
+  $("answer").hidden = false;
+  $("results").classList.remove("stale");
+  await drawMap();
+}
+
+// columns: [heading, value, extra] where extra is decimals for a number, or a function adding nodes
+function table(id, rows, columns, sort = null) {
+  const sorted = sort === null ? rows : [...rows].sort((a, b) => {
+    const [x, y] = [columns[sort.column][1](a), columns[sort.column][1](b)];
+    return sort.direction * (typeof x === "number" ? x - y : x.localeCompare(y));
+  });
+  const isNum = (c) => typeof c[2] === "number";
+  const head = columns.map((c, i) => {
+    const button = el("button", { type: "button", textContent: c[0] + (sort?.column === i ? (sort.direction > 0 ? " ▲" : " ▼") : "") });
+    const direction = sort?.column === i ? -sort.direction : isNum(c) ? -1 : 1;
+    button.addEventListener("click", () => table(id, rows, columns, { column: i, direction }));
+    return el("th", { className: isNum(c) ? "num" : "" }, button);
+  });
+  $(id).replaceChildren(
+    el("thead", {}, el("tr", {}, ...head)),
+    el("tbody", {}, ...sorted.map((r) => el("tr", {}, ...columns.map((c) => isNum(c)
+      ? el("td", { className: "num", textContent: num(c[1](r), c[2]) })
+      : el("td", {}, c[1](r), ...(c[2] ? c[2](r) : [])))))));
+}
+
+async function drawMap() {
+  const map = $("map");
+  if (typeof mermaid === "undefined") {
+    map.textContent = "The map drawing library did not load. Use the text view instead.";
+    return;
+  }
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  mermaid.initialize({
+    startOnLoad: false, securityLevel: "strict", maxTextSize: 500000, maxEdges: 3000,
+    flowchart: { useMaxWidth: false }, theme: "base",
+    themeVariables: dark
+      ? { background: "#1f2428", primaryColor: "#2b3238", primaryTextColor: "#e9ecee", primaryBorderColor: "#e8833a", lineColor: "#8f9aa4", edgeLabelBackground: "#1f2428" }
+      : { background: "#ffffff", primaryColor: "#fdf1e8", primaryTextColor: "#1d2125", primaryBorderColor: "#e8833a", lineColor: "#6b757e", edgeLabelBackground: "#ffffff" },
+  });
+  try {
+    const { svg } = await mermaid.render("process-map", answer.mermaid);
+    map.innerHTML = svg;   // Mermaid's own output, sanitised by its strict mode
+    setZoom(Math.max(0.7, fitZoom()));   // open readable; Fit shows the whole map
+  } catch {
+    map.textContent = "This map could not be drawn. Use the text view instead.";
+  }
+}
+function setZoom(value) {
+  const svg = $("map").querySelector("svg");
+  if (!svg) return;
+  zoom = Math.min(4, Math.max(0.05, value));
+  const box = svg.viewBox.baseVal;
+  svg.style.width = box.width * zoom + "px";
+  svg.style.height = box.height * zoom + "px";
+}
+function fitZoom() {
+  const svg = $("map").querySelector("svg");
+  return svg ? Math.min(1, ($("map").clientWidth - 4) / svg.viewBox.baseVal.width) : 1;
+}
+
+setUp();
+start();

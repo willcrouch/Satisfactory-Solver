@@ -1,0 +1,180 @@
+"use strict";
+// The same linear model as api/R/solver.R, solved in the browser with HiGHS.
+// Change one and change the other: api/tests/compare_page.R checks they agree.
+const SatisfactorySolver = (() => {
+  const WASTE_ITEMS = ["Uranium Waste", "Plutonium Waste"];
+  const FREE_INPUT = "Water";   // never capped and not counted as an input: it only costs power
+  const ACTIVE_TOL = 1e-4;      // anything smaller is solver noise
+  const TIE_BREAKER = 1e-6;     // per MW: stops idle machines and wasted power on ties
+  const MAX = 1e6;
+
+  const round = (x, digits) => Number(x.toFixed(digits));
+  const sum = (list) => list.reduce((a, b) => a + b, 0);
+  const terms = (pairs) => pairs.filter(([c]) => c !== 0)
+    .map(([c, name]) => `${c < 0 ? "-" : "+"} ${Math.abs(c)} ${name}`).join("\n  ");
+
+  // Throws an Error with a readable message when the request makes no sense
+  function check(data, r) {
+    const amount = (value, name) => {
+      if (!(value >= 0.001 && value <= MAX)) throw new Error(`${name}: enter a number from 0.001 to ${MAX}.`);
+    };
+    const range = (value, name, high) => {
+      if (!(value >= 0 && value <= high)) throw new Error(`${name}: enter a number from 0 to ${high}.`);
+    };
+    const wanted = { ...r.targets, ...r.maximize };
+    if (Object.keys(wanted).length === 0) throw new Error("Set an amount or pick an item to maximize.");
+    for (const [name, value] of Object.entries(wanted)) {
+      amount(value, name);
+      const known = data.item_tiers.find((i) => i.item === name);
+      if (!known) throw new Error(`Unknown item: ${name}.`);
+      if (known.tier > r.tier) throw new Error(`${name} needs Tier ${known.tier}.`);
+    }
+    for (const [name, value] of Object.entries(r.resources ?? {})) amount(value, name);
+    range(r.power_slack * 100, "Headroom", 1000);
+    range(r.base_power, "Already on the grid", MAX);
+    if (r.base_power === 0 && r.tier < Math.min(...data.generators.map((g) => g.tier_unlocked)))
+      throw new Error(`Tier ${r.tier} has no automated generators, so enter the power you already have on the grid.`);
+    if (Object.keys(r.maximize).length > 0 && !r.resources)
+      throw new Error("Making as much as possible needs at least one raw resource amount.");
+  }
+
+  // request: tier, targets {item: per minute}, maximize {item: weight}, minimize "power" | "inputs",
+  //          resources {raw: per minute} or null for no caps, power_slack, base_power,
+  //          allow_waste_storage, use_peak_power
+  function solve(highs, data, request) {
+    check(data, request);
+    const { tier, targets, maximize, minimize, resources, power_slack: slack, base_power: base } = request;
+
+    const recs = data.recipes.filter((r) => r.tier_unlocked <= tier)
+      .map((r, k) => ({ ...r, v: "x" + k, mw: request.use_peak_power ? r.power_mw_peak : r.power_mw }));
+    const gens = data.generators.filter((g) => g.tier_unlocked <= tier).map((g, k) => ({ ...g, v: "g" + k }));
+    const recById = new Map(recs.map((r) => [r.recipe_id, r]));
+    const genById = new Map(gens.map((g) => [g.gen_id, g]));
+
+    // One line per recipe or generator and item: who makes or uses how much
+    const io = [
+      ...data.recipe_io.filter((l) => recById.has(l.recipe_id)).map((l) => ({ of: recById.get(l.recipe_id), item: l.item, rate: l.rate_per_min })),
+      ...data.generator_io.filter((l) => genById.has(l.gen_id)).map((l) => ({ of: genById.get(l.gen_id), item: l.item, rate: l.rate_per_min })),
+    ];
+    const items = [...new Set(io.map((l) => l.item))].sort();
+    const y = new Map(items.map((item, k) => [item, "y" + k]));   // net output per item
+    const extraction = io.filter((l) => l.of.is_extraction);
+    const inputs = extraction.filter((l) => l.item !== FREE_INPUT);
+
+    // Mass balance per item: made - used - net output = 0
+    const rows = items.map((item, k) =>
+      `m${k}: ${terms([...io.filter((l) => l.item === item).map((l) => [l.rate, l.of.v]), [-1, y.get(item)]])} = 0`);
+    // Raw resource caps: extraction only, so Converter-made ore is not capped
+    if (resources) inputs.forEach((l, k) => rows.push(`c${k}: ${terms([[l.rate, l.of.v]])} <= ${resources[l.item] ?? 0}`));
+    // Targets: net output >= share * amount
+    Object.entries(targets).forEach(([item, amount], k) => rows.push(`t${k}: ${terms([[1, y.get(item)], [-amount, "share"]])} >= 0`));
+    // Power: generated + base >= (1 + slack) * consumed
+    rows.push(`p: ${terms([...recs.map((r) => [-(1 + slack) * r.mw, r.v]), ...gens.map((g) => [g.power_mw, g.v])])} >= ${-base}`);
+
+    // Goal (the solver maximises, so anything minimised is negative)
+    const cost = new Map([...recs.map((r) => [r.v, -TIE_BREAKER * r.mw]), ...gens.map((g) => [g.v, -TIE_BREAKER * g.power_mw])]);
+    if (Object.keys(maximize).length > 0) {
+      for (const [item, weight] of Object.entries(maximize)) cost.set(y.get(item), weight);
+    } else if (minimize === "inputs") {
+      for (const l of inputs) cost.set(l.of.v, cost.get(l.of.v) - l.rate);
+    } else {
+      for (const r of recs) cost.set(r.v, -r.mw);
+    }
+
+    const run = (objective, share) => highs.solve([
+      "Maximize", ` goal: ${objective}`, "Subject To", ...rows.map((r) => " " + r), "Bounds", ` ${share}`,
+      ...(request.allow_waste_storage ? [] : WASTE_ITEMS.filter((w) => y.has(w)).map((w) => ` ${y.get(w)} = 0`)),
+      "End",
+    ].join("\n"), { output_flag: false, time_limit: 20 });
+
+    const best = run(terms([...cost].map(([name, c]) => [c, name])), "share = 1");
+    if (best.Status !== "Optimal") {
+      if (Object.keys(targets).length === 0) throw new Error(`The solver stopped without an answer (${best.Status}).`);
+      // The targets do not fit: find how much of them does
+      const partial = run("+ 1 share", "0 <= share <= 1");
+      if (partial.Status !== "Optimal") throw new Error(`The solver stopped without an answer (${partial.Status}).`);
+      const share = Math.floor(1000 * partial.Columns.share.Primal) / 1000;
+      return {
+        status: "infeasible", share_possible: share,
+        message: share > 0
+          ? `Your resources and power only cover ${(100 * share).toFixed(1)}% of the target: ` +
+            Object.entries(targets).map(([item, amount]) => `${item} ${(amount * share).toFixed(1)}/min`).join(", ")
+          : "None of the target can be made with these resources and power",
+      };
+    }
+
+    const value = (name) => best.Columns[name]?.Primal ?? 0;
+    for (const unit of [...recs, ...gens]) unit.count = value(unit.v);
+    const consumed = sum(recs.map((r) => r.count * r.mw));
+    const generated = sum(gens.map((g) => g.count * g.power_mw));
+    const activeRecs = recs.filter((r) => r.count > ACTIVE_TOL);
+    const activeGens = gens.filter((g) => g.count > ACTIVE_TOL);
+    const asked = (item) => item in targets || item in maximize;
+    const outputs = items.map((item) => ({ item, rate_per_min: value(y.get(item)) }))
+      .filter((o) => o.rate_per_min > ACTIVE_TOL)
+      .sort((a, b) => asked(b.item) - asked(a.item) || b.rate_per_min - a.rate_per_min);
+
+    return {
+      status: "optimal",
+      power: {
+        consumed_mw: round(consumed, 2), slack_pct: 100 * slack, required_with_slack: round(consumed * (1 + slack), 2),
+        generated_mw: round(generated, 2), base_power_mw: base, headroom_mw: round(generated + base - consumed, 2),
+      },
+      inputs: extraction.map((l) => ({ item: l.item, rate_per_min: round(l.rate * l.of.count, 4) })).filter((i) => i.rate_per_min > ACTIVE_TOL),
+      outputs: outputs.map((o) => ({ ...o, rate_per_min: round(o.rate_per_min, 4) })),
+      machines: activeRecs.map((r) => ({
+        recipe_id: r.recipe_id, name: r.name, building: r.building, is_alternate: r.is_alternate,
+        machines: round(r.count, 4), mw_used: round(r.count * r.mw, 2),
+      })),
+      generators: activeGens.map((g) => ({ gen_id: g.gen_id, name: g.name, machines: round(g.count, 4), mw_generated: round(g.count * g.power_mw, 2) })),
+      ...processGraph(activeRecs, activeGens, outputs, io),
+    };
+  }
+
+  // Nodes, edges and a Mermaid flowchart. Each producer's flow of an item is shared
+  // across its consumers in proportion. An item with 3+ producers and 3+ consumers
+  // goes through one shared node, which avoids a tangle of crossing edges.
+  function processGraph(recs, gens, outputs, io) {
+    const safe = (text) => text.replace(/[^A-Za-z0-9]/g, "_");
+    const show = (x) => (x < 0.1 ? String(Number(x.toPrecision(2))) : x.toFixed(1));
+    const idOf = (unit) => (unit.gen_id ? "G_" + safe(unit.gen_id) : "R_" + safe(unit.recipe_id));
+
+    const nodes = [
+      ...recs.map((r) => ({ id: idOf(r), type: "recipe", name: r.name, label: `${r.name}<br/>${r.count.toFixed(2)}x ${r.building} (${show(r.count * r.mw)} MW)` })),
+      ...gens.map((g) => ({ id: idOf(g), type: "generator", name: g.name, label: `${g.name}<br/>${g.count.toFixed(2)}x (+${show(g.count * g.power_mw)} MW)` })),
+      ...outputs.map((o) => ({ id: "OUT_" + safe(o.item), type: "output", name: o.item, label: `Output: ${o.item}<br/>${show(o.rate_per_min)}/min` })),
+    ];
+
+    const active = new Set([...recs, ...gens]);
+    const flows = [
+      ...io.filter((l) => active.has(l.of)).map((l) => ({ id: idOf(l.of), item: l.item, rate: l.rate * l.of.count })),
+      ...outputs.map((o) => ({ id: "OUT_" + safe(o.item), item: o.item, rate: -o.rate_per_min })),
+    ];
+    let edges = [];
+    for (const item of new Set(flows.map((f) => f.item))) {
+      const made = flows.filter((f) => f.item === item && f.rate > ACTIVE_TOL);
+      const used = flows.filter((f) => f.item === item && f.rate < -ACTIVE_TOL);
+      if (made.length === 0 || used.length === 0) continue;
+      if (made.length >= 3 && used.length >= 3) {
+        const pool = "POOL_" + safe(item);
+        nodes.push({ id: pool, type: "pool", name: item, label: item });
+        edges.push(...made.map((m) => ({ from: m.id, to: pool, item, rate: m.rate })), ...used.map((u) => ({ from: pool, to: u.id, item, rate: -u.rate })));
+      } else {
+        const total = sum(used.map((u) => -u.rate));
+        for (const u of used) for (const m of made) edges.push({ from: m.id, to: u.id, item, rate: (m.rate * -u.rate) / total });
+      }
+    }
+    edges = edges.filter((e) => e.rate > ACTIVE_TOL);
+
+    const shape = { recipe: ['["', '"]'], generator: ['(["', '"])'], output: ['[["', '"]]'], pool: ['(("', '"))'] };
+    const mermaid = ["flowchart LR",
+      ...nodes.map((n) => `  ${n.id}${shape[n.type][0]}${n.label.replace(/"/g, "#quot;")}${shape[n.type][1]}`),
+      ...edges.map((e) => `  ${e.from} -->|"${show(e.rate)}/m ${e.item}"| ${e.to}`),
+    ].join("\n");
+    return { nodes, edges: edges.map((e) => ({ ...e, rate: round(e.rate, 4) })), mermaid };
+  }
+
+  return { solve, FREE_INPUT };
+})();
+
+if (typeof module !== "undefined") module.exports = SatisfactorySolver;   // for the Node test

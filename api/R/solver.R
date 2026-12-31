@@ -1,0 +1,255 @@
+# api/R/solver.R
+# Continuous LP (no integer variables): machine counts may be fractional, which
+# in the game means underclocking the last machine.
+library(ROI)
+library(ROI.plugin.highs)
+library(slam)
+
+WASTE_ITEMS <- c("Uranium Waste", "Plutonium Waste")
+FREE_INPUT  <- "Water"   # never capped and not counted as an input: it only costs power
+ACTIVE_TOL  <- 1e-4   # anything smaller is solver noise
+TIE_BREAKER <- 1e-6   # per MW: stops idle machines and wasted power on ties
+
+# targets:   named list, per-minute amount to make of each item
+# maximize:  named list, weight of each item to make as much of as possible
+# minimize:  "power" (MW used) or "inputs" (raw resources per minute, water aside);
+#            applies when nothing is maximized
+# resources: named list, per-minute cap for each raw resource (left out = 0),
+#            or NULL for no caps at all
+solve_factory <- function(game_data, tier = 9, resources = NULL, targets = list(),
+                          maximize = list(), minimize = c("power", "inputs"),
+                          power_slack = 0.05, base_power = 0,
+                          allow_waste_storage = FALSE, use_peak_power = FALSE) {
+  minimize <- match.arg(minimize)
+
+  recs <- game_data$recipes[game_data$recipes$tier_unlocked <= tier, ]
+  gens <- game_data$generators[game_data$generators$tier_unlocked <= tier, ]
+  if (use_peak_power) recs$power_mw <- recs$power_mw_peak
+
+  rec_io <- game_data$recipe_io[game_data$recipe_io$recipe_id %in% recs$recipe_id, ]
+  gen_io <- game_data$generator_io[game_data$generator_io$gen_id %in% gens$gen_id, ]
+  items  <- sort(unique(c(rec_io$item, gen_io$item)))
+
+  # --- Variables: x = machines per recipe, g = generators, y = net output per item,
+  #     share = part of the targets that is met (fixed at 1 in a normal solve) ---
+  n_x <- nrow(recs); n_g <- nrow(gens); n_y <- length(items)
+  n_vars <- n_x + n_g + n_y + 1
+  idx_x <- seq_len(n_x)
+  idx_g <- n_x + seq_len(n_g)
+  idx_y <- n_x + n_g + seq_len(n_y)
+  idx_share <- n_vars
+
+  # --- Mass balance per item: made - used - net output = 0 ---
+  A_mass <- simple_triplet_matrix(
+    i = c(match(rec_io$item, items), match(gen_io$item, items), seq_len(n_y)),
+    j = c(idx_x[match(rec_io$recipe_id, recs$recipe_id)],
+          idx_g[match(gen_io$gen_id, gens$gen_id)], idx_y),
+    v = c(rec_io$rate_per_min, gen_io$rate_per_min, rep(-1, n_y)),
+    nrow = n_y, ncol = n_vars
+  )
+
+  # --- Raw resource caps: extraction only, so Converter-made ore is not capped ---
+  ext    <- rec_io[rec_io$recipe_id %in% recs$recipe_id[recs$is_extraction], ]
+  inputs <- ext[ext$item != FREE_INPUT, ]
+  capped <- if (is.null(resources)) character(0) else unique(inputs$item)
+  caps   <- vapply(capped, function(m) as.numeric(resources[[m]] %||% 0), numeric(1))
+  in_cap <- inputs[inputs$item %in% capped, ]
+  A_res  <- simple_triplet_matrix(
+    i = match(in_cap$item, capped),
+    j = idx_x[match(in_cap$recipe_id, recs$recipe_id)],
+    v = in_cap$rate_per_min,
+    nrow = length(capped), ncol = n_vars
+  )
+
+  # --- Targets: net output >= share * amount ---
+  amounts <- unlist(targets) %||% numeric(0)
+  n_t     <- length(amounts)
+  A_tgt   <- simple_triplet_matrix(
+    i = rep(seq_len(n_t), 2),
+    j = c(idx_y[match(names(amounts), items)], rep(idx_share, n_t)),
+    v = c(rep(1, n_t), -unname(amounts)),
+    nrow = n_t, ncol = n_vars
+  )
+
+  # --- Power: generated + base >= (1 + slack) * consumed ---
+  A_pwr <- simple_triplet_matrix(
+    i = rep(1, n_x + n_g), j = c(idx_x, idx_g),
+    v = c(-(1 + power_slack) * recs$power_mw, gens$power_mw),
+    nrow = 1, ncol = n_vars
+  )
+
+  # --- Goal (the solver maximises, so anything minimised is negative) ---
+  weights <- unlist(maximize)
+  obj <- numeric(n_vars)
+  obj[idx_x] <- -TIE_BREAKER * recs$power_mw
+  obj[idx_g] <- -TIE_BREAKER * gens$power_mw
+  if (length(weights) > 0) {
+    obj[idx_y[match(names(weights), items)]] <- unname(weights)
+  } else if (minimize == "power") {
+    obj[idx_x] <- -recs$power_mw
+  } else {
+    j <- idx_x[match(inputs$recipe_id, recs$recipe_id)]
+    obj[j] <- obj[j] - inputs$rate_per_min
+  }
+
+  # --- Nuclear waste may not pile up unless storage is allowed ---
+  ub <- rep(Inf, n_vars)
+  if (!allow_waste_storage) ub[idx_y[items %in% WASTE_ITEMS]] <- 0
+
+  solve_for <- function(objective, min_share) {
+    lb <- rep(0, n_vars)
+    lb[idx_share] <- min_share
+    ub[idx_share] <- 1
+    ROI_solve(OP(
+      objective   = L_objective(objective),
+      constraints = L_constraint(
+        L   = rbind(A_mass, A_res, A_tgt, A_pwr),
+        dir = c(rep("==", n_y), rep("<=", length(capped)), rep(">=", n_t), ">="),
+        rhs = c(rep(0, n_y), unname(caps), rep(0, n_t), -base_power)
+      ),
+      bounds  = V_bound(li = seq_len(n_vars), ui = seq_len(n_vars), lb = lb, ub = ub),
+      maximum = TRUE
+    ), solver = "highs", control = list(time_limit = 5))   # seconds; a normal solve takes 0.1
+  }
+
+  sol <- solve_for(obj, min_share = 1)
+  if (sol$status$code != 0) {
+    if (n_t == 0) return(list(status = "failed", message = sol$status$msg$message))
+    # The targets do not fit: find how much of them does
+    best <- solve_for(replace(numeric(n_vars), idx_share, 1), min_share = 0)
+    if (best$status$code != 0) return(list(status = "failed", message = best$status$msg$message))
+    share <- floor(1000 * solution(best)[idx_share]) / 1000
+    return(list(
+      status = "infeasible",
+      message = if (share > 0) {
+        sprintf("Your resources and power only cover %.1f%% of the target: %s", 100 * share,
+                paste(sprintf("%s %.1f/min", names(amounts), amounts * share), collapse = ", "))
+      } else {
+        "None of the target can be made with these resources and power"
+      },
+      share_possible = share
+    ))
+  }
+
+  v <- solution(sol)
+  recs$machines <- v[idx_x]
+  gens$machines <- v[idx_g]
+  used      <- data.frame(item = ext$item,
+                          rate_per_min = ext$rate_per_min * recs$machines[match(ext$recipe_id, recs$recipe_id)])
+  used      <- used[used$rate_per_min > ACTIVE_TOL, ]
+  consumed  <- sum(recs$machines * recs$power_mw)
+  generated <- sum(gens$machines * gens$power_mw)
+
+  recs <- recs[recs$machines > ACTIVE_TOL, ]
+  gens <- gens[gens$machines > ACTIVE_TOL, ]
+  recs$mw <- recs$machines * recs$power_mw
+  gens$mw <- gens$machines * gens$power_mw
+  outs <- data.frame(item = items, rate_per_min = v[idx_y])
+  outs <- outs[outs$rate_per_min > ACTIVE_TOL, ]
+  outs <- outs[order(!outs$item %in% c(names(amounts), names(weights)), -outs$rate_per_min), ]  # asked-for items first
+
+  graph <- build_process_graph(recs, gens, outs, rec_io, gen_io)
+
+  list(
+    status = "optimal",
+    power = list(
+      consumed_mw         = round(consumed, 2),
+      slack_pct           = 100 * power_slack,
+      required_with_slack = round(consumed * (1 + power_slack), 2),
+      generated_mw        = round(generated, 2),
+      base_power_mw       = base_power,
+      headroom_mw         = round(generated + base_power - consumed, 2)
+    ),
+    inputs  = data.frame(item = used$item, rate_per_min = round(used$rate_per_min, 4)),
+    outputs = data.frame(item = outs$item, rate_per_min = round(outs$rate_per_min, 4)),
+    machines = data.frame(
+      recipe_id = recs$recipe_id, name = recs$name, building = recs$building,
+      is_alternate = recs$is_alternate, machines = round(recs$machines, 4),
+      mw_used = round(recs$mw, 2)
+    ),
+    generators = data.frame(
+      gen_id = gens$gen_id, name = gens$name, machines = round(gens$machines, 4),
+      mw_generated = round(gens$mw, 2)
+    ),
+    nodes   = graph$nodes,
+    edges   = graph$edges,
+    mermaid = graph$mermaid
+  )
+}
+
+# Turns an active solution into nodes, edges and a Mermaid flowchart. Each
+# producer's flow of an item is shared across its consumers in proportion.
+# With pool_nodes, an item with 3+ producers and 3+ consumers goes through one
+# shared node, which avoids a tangle of crossing edges.
+build_process_graph <- function(recs, gens, outs, rec_io, gen_io, pool_nodes = TRUE) {
+  safe_id <- function(x) gsub("[^A-Za-z0-9]", "_", x)
+  num <- function(x) ifelse(x < 0.1, format(signif(x, 2), scientific = FALSE, trim = TRUE),
+                            sprintf("%.1f", x))
+  cnt <- function(x) sprintf("%.2f", x)
+
+  nodes <- rbind(
+    data.frame(
+      id = sprintf("R_%s", safe_id(recs$recipe_id)),
+      type = rep(c("recipe"), nrow(recs)), name = recs$name,
+      label = sprintf("%s<br/>%sx %s (%s MW)", recs$name, cnt(recs$machines), recs$building, num(recs$mw))
+    ),
+    data.frame(
+      id = sprintf("G_%s", safe_id(gens$gen_id)),
+      type = rep("generator", nrow(gens)), name = gens$name,
+      label = sprintf("%s<br/>%sx (+%s MW)", gens$name, cnt(gens$machines), num(gens$mw))
+    ),
+    data.frame(
+      id = sprintf("OUT_%s", safe_id(outs$item)),
+      type = rep("output", nrow(outs)), name = outs$item,
+      label = sprintf("Output: %s<br/>%s/min", outs$item, num(outs$rate_per_min))
+    )
+  )
+
+  # Signed flow of every item through every active node
+  r <- rec_io[rec_io$recipe_id %in% recs$recipe_id, ]
+  g <- gen_io[gen_io$gen_id %in% gens$gen_id, ]
+  flows <- rbind(
+    data.frame(id = sprintf("R_%s", safe_id(r$recipe_id)), item = r$item,
+               rate = r$rate_per_min * recs$machines[match(r$recipe_id, recs$recipe_id)]),
+    data.frame(id = sprintf("G_%s", safe_id(g$gen_id)), item = g$item,
+               rate = g$rate_per_min * gens$machines[match(g$gen_id, gens$gen_id)]),
+    data.frame(id = sprintf("OUT_%s", safe_id(outs$item)), item = outs$item, rate = -outs$rate_per_min)
+  )
+
+  edges <- data.frame(from = character(0), to = character(0), item = character(0), rate = numeric(0))
+  for (it in unique(flows$item)) {
+    f    <- flows[flows$item == it, ]
+    made <- f[f$rate > ACTIVE_TOL, ]
+    used <- f[f$rate < -ACTIVE_TOL, ]
+    if (nrow(made) == 0 || nrow(used) == 0) next
+    if (pool_nodes && nrow(made) >= 3 && nrow(used) >= 3) {
+      pool  <- paste0("POOL_", safe_id(it))
+      nodes <- rbind(nodes, data.frame(id = pool, type = "pool", name = it, label = it))
+      edges <- rbind(edges,
+                     data.frame(from = made$id, to = pool, item = it, rate = made$rate),
+                     data.frame(from = pool, to = used$id, item = it, rate = -used$rate))
+    } else {
+      share <- outer(made$rate, -used$rate) / sum(-used$rate)
+      edges <- rbind(edges, data.frame(
+        from = rep(made$id, times = nrow(used)), to = rep(used$id, each = nrow(made)),
+        item = it, rate = as.vector(share)
+      ))
+    }
+  }
+  edges <- edges[edges$rate > ACTIVE_TOL, ]
+
+  shape <- list(recipe = c('["', '"]'), generator = c('(["', '"])'),
+                output = c('[["', '"]]'), pool = c('(("', '"))'))
+  node_lines <- vapply(seq_len(nrow(nodes)), function(k) {
+    s <- shape[[nodes$type[k]]]
+    paste0("  ", nodes$id[k], s[1], gsub('"', "#quot;", nodes$label[k]), s[2])
+  }, character(1))
+  edge_lines <- sprintf('  %s -->|"%s/m %s"| %s', edges$from, num(edges$rate), edges$item, edges$to)
+
+  edges$rate <- round(edges$rate, 4)
+  rownames(edges) <- rownames(nodes) <- NULL
+  list(nodes = nodes, edges = edges,
+       mermaid = paste(c("flowchart LR", node_lines, edge_lines), collapse = "\n"))
+}
+
+`%||%` <- function(a, b) if (!is.null(a) && length(a) > 0) a else b

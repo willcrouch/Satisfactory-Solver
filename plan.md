@@ -1,0 +1,248 @@
+# Satisfactory Linear Programming Factory Planner — Implementation Plan
+
+## 1. Objective & Core Requirements
+Build a decoupled web application for planning optimal Satisfactory 1.0+ production chains using Linear Programming (LP):
+
+1. **Tier Selection:** Filter all unlocked buildings, recipes, and generators by selected Milestone Tier (`0–9`).
+2. **Resource Constraints:** Allow configurable per-minute caps for 12 raw resources, or no caps when amounts are set. Water is never capped: it only costs the extractor's electricity.
+   * **2a. Goals:** Set an amount per minute (e.g. 200 frames) using the least electricity or the least raw inputs, make as much as possible, or hold amounts and maximize the rest.
+3. **Alternate Recipes:** Assume all alternate recipes are unlocked and available once their building and input items are reachable at or below the selected tier.
+4. **Electricity Accounting:** Self-fund factory power (extractors + production buildings) using unlocked generators and available resources, plus optional fixed baseline grid power.
+   * **4a. Configurable Power Slack:** Enforce a user-defined headroom buffer (default `5%`, i.e., `1.05x` total consumed MW).
+5. **Text-Based Process Flow Mapping:** Render clean, image-free process maps showing exact item flows from raw extraction through intermediates to final output (e.g., `100/m Iron Ore -> 100/m Iron Ingot -> 100/m Iron Rod -> 500/m Screws`) using **Mermaid.js** (with raw `nodes`/`edges` JSON also returned for future Cytoscape.js upgrades).
+
+---
+
+## 2. System Architecture
+
+GitHub Pages serves static files only, so the page solves the LP itself, in the visitor's browser. Nothing is hosted and there is no public API to protect.
+
+* **Page (`docs/` on GitHub Pages):** `index.html`, `app.js` and `styles.css`, with `solver.js` (the LP) and `game_data.json`. The solver is HiGHS compiled to WebAssembly, kept in `docs/vendor/`. Mermaid.js comes from a CDN, pinned to one version with an integrity hash.
+* **R (`api/`):** the parser that builds the game data, the same LP through `ROI` + `ROI.plugin.highs`, and a `plumber` API for use on your own PC. `api/tests/compare_page.R` checks that the page and R give the same answers; run it after changing either solver.
+
+### Proposed Repository Layout
+```text
+Satisfactory-Solver/
+├── plan.md
+├── api/
+│   ├── data/
+│   │   ├── en-US.json           # Git-ignored official game dump (CommunityResources/Docs/)
+│   │   ├── build_game_data.R    # Parser -> game_data.rds and docs/game_data.json
+│   │   └── game_data.rds        # Normalized recipes, IO, extractors, generators, item tiers
+│   ├── R/solver.R               # ROI LP builder, waste/power constraints, Mermaid graph builder
+│   ├── plumber.R                # /health, /metadata, /solve
+│   ├── run_local.R              # Page and API on your own PC
+│   └── tests/                   # smoke_tests.R, compare_page.R
+└── docs/                        # Served via GitHub Pages (main, /docs)
+    ├── index.html, app.js, styles.css
+    ├── solver.js                # The LP in the browser
+    ├── game_data.json
+    └── vendor/highs-1.16.1/
+```
+
+---
+
+## 3. Phase 1 — Game Data Pipeline (`api/data/build_game_data.R`)
+
+### Source Data
+Parse Satisfactory 1.0+'s official `CommunityResources/Docs/en-US.json` into `api/data/game_data.rds` rather than hand-coding recipes.
+
+### Required Parsing Rules
+1. **UTF-16LE BOM Handling:** Detect leading `0xFF 0xFE` bytes and convert from `UTF-16LE` to `UTF-8` via `iconv()` before calling `jsonlite::fromJSON()`.
+2. **Fluid/Gas Unit Scaling:** Items with `mForm` in `c("RF_LIQUID", "RF_GAS")` store quantities in $\text{cm}^3$; divide amounts by `1000` to convert to $\text{m}^3/\text{min}$.
+3. **Building Whitelist:** Include only automated production buildings (`Smelter`, `Constructor`, `Assembler`, `Foundry`, `Refinery`, `Packager`, `Manufacturer`, `Blender`, `Particle Accelerator`, `Converter`, `Quantum Encoder`). Exclude Craft Bench, Build Gun, Equipment Workshop, and seasonal FICSMAS/event recipes.
+4. **Variable Power Buildings:** For the Particle Accelerator, Converter and Quantum Encoder only (ordinary recipes also carry a factor of 1, which the game ignores), compute and store both:
+   * `power_mw = mVariablePowerConsumptionConstant + 0.5 * mVariablePowerConsumptionFactor` (average)
+   * `power_mw_peak = mVariablePowerConsumptionConstant + mVariablePowerConsumptionFactor` (peak)
+   * Note: Coffee Stain's JSON key for cycle time is spelled `mManufactoringDuration` (with an `o`).
+5. **Raw Resource Extraction Table (13 Resources):** Append synthetic extraction recipes (`is_extraction = TRUE`, zero inputs) so extractor power is automatically budgeted:
+   * Miners (120/min @ 15 MW baseline): Iron Ore (T0), Copper Ore (T0), Limestone (T0), Caterium Ore (T1), Raw Quartz (T1), SAM (T1), Coal (T3), Sulfur (T3), Bauxite (T7), Uranium (T8).
+   * Water Extractor: 120/min @ 20 MW (T3).
+   * Oil Extractor: 120/min @ 40 MW (T5).
+   * Resource Well Pressurizer (Nitrogen Gas): 120/min @ 150 MW (T8).
+6. **Generator Profiles (Satisfactory 1.0+ Rates):**
+   * **Coal Generator (75 MW, 45/m Water):** Coal (15/m, T3), Compacted Coal (50/7/m, T3), Petroleum Coke (25/m, T5).
+   * **Fuel Generator (250 MW):** Fuel (20/m, T5), Turbofuel (7.5/m, T5), Rocket Fuel (25/6/m, T8), Ionized Fuel (3/m, T9).
+   * **Nuclear Power Plant (2500 MW, 240/m Water):** Uranium Fuel Rod (0.2/m -> +10/m Uranium Waste, T8), Plutonium Fuel Rod (0.1/m -> +1/m Plutonium Waste, T8), Ficsonium Fuel Rod (1/m -> 0 waste, T9).
+7. **Fixed-Point Tier Propagation:** Alternate and MAM recipes lack direct milestone tiers in `FGSchematic`. Seed raw extracted resources with their unlock tiers, then iteratively relax:
+   * Generators take part in this step, because nuclear waste is made only by them.
+   * $\text{tier}(\text{item}) = \min_{r \text{ producing item}} \max(\text{base\_tier}(r), \max_{k \in \text{inputs}(r)} \text{tier}(k))$
+   * Stamp each recipe with its effective reachable tier and drop unreachable items (e.g., leaves, alien remains).
+
+### Output Schema (`game_data.rds`)
+A named list containing:
+* `recipes`: `recipe_id, name, building, tier_unlocked, is_alternate, is_extraction, power_mw, power_mw_peak`
+* `recipe_io`: `recipe_id, item, rate_per_min` (negative = input, positive = output)
+* `generators`: `gen_id, name, tier_unlocked, power_mw`
+* `generator_io`: `gen_id, item, rate_per_min` (negative = fuel/water, positive = nuclear waste)
+* `item_tiers`: `item, tier` (all producible items with minimum unlock tier)
+* `raw_resources`: character vector of the 13 raw resource display names
+
+---
+
+## 4. Phase 2 — LP Formulation & Graph Builder (`api/R/solver.R`)
+
+### Dependencies
+`ROI`, `ROI.plugin.highs` (fallback: `ROI.plugin.glpk`), `dplyr`, `tidyr`, `jsonlite`, `stringr`.
+*(HiGHS is preferred over GLPK for numerical stability across wide Satisfactory scales like 0.5 Nuclear Pasta/min vs. 1,200 Water/min.)*
+
+### Mathematical Model (Continuous LP)
+Filter `recipes` and `generators` to `tier_unlocked <= tier`. Swap `power_mw` for `power_mw_peak` if `use_peak_power == TRUE`.
+
+* **Decision Variables** (all $\ge 0$):
+  * $x_r$: Clock-adjusted machine count for recipe $r$ (fractional values = underclocking).
+  * $g_p$: Generator count for fuel profile $p$.
+  * $y_i$: Net final output / AWESOME Sink surplus of item $i$ per minute.
+* **Objective** (one of three, each with the tie-breaker $- 10^{-6} \left(\sum_{r} \text{MW}_r x_r + \sum_{p} \text{MW}_p g_p\right)$):
+  * As much as possible: $\max \sum_{i} w_i y_i$, where $w_i$ are user weights. With several items this tends to put everything into one; set amounts for a mix.
+  * Least electricity: $\min \sum_{r} \text{MW}_r x_r$
+  * Least raw inputs: $\min$ of total raw resources extracted per minute, every resource counting the same and Water not counted.
+
+  The $-10^{-6} \cdot \text{MW}$ tie-breaker eliminates idle machines or wasted power on degenerate optima.
+* **Constraints:**
+  1. **Mass Balance (per item $i$):**
+     $$\sum_r \text{IO}_{i,r} x_r + \sum_p \text{GenIO}_{i,p} g_p - y_i = 0$$
+  2. **Raw Resource Caps (per raw resource $m$):**
+     $$\sum_{r \in \text{Extract}(m)} \text{IO}_{m,r} x_r \le \text{Available}_m$$
+     *(Default omitted raw resources to `0` so the LP cannot invent unbounded ore. Water has no cap. With set amounts and no resources given at all, nothing is capped and the answer is what the factory needs.)*
+  3. **Electricity Balance with Slack ($\alpha$):**
+     $$\sum_p \text{MW}_p g_p - (1 + \alpha) \sum_r \text{MW}_r x_r \ge -\text{BasePower}$$
+  4. **Radioactive Waste Protection:**
+     If `allow_waste_storage == FALSE`, set upper bound $y_i \le 0$ for `Uranium Waste` and `Plutonium Waste`. This forces Nuclear setups to reprocess/sink Plutonium Fuel Rods (T8) or close the Ficsonium loop (T9).
+  5. **Target Amounts:** $y_i \ge \text{Amount}_i$ for every item with a set amount. If that cannot be met, a second solve finds the largest share of the targets that fits, and the API reports it.
+
+### Process Map Builder (`build_process_graph()`)
+1. Keep active recipes ($x_r > 10^{-4}$), active generators ($g_p > 10^{-4}$), and active net outputs ($y_i > 10^{-4}$).
+2. Create node records and Mermaid declarations:
+   * Recipes: `R_<id>["<Name><br/><machines>x <Building> (<MW> MW)"]`
+   * Generators: `G_<id>(["<Name><br/><machines>x (+<MW> MW)"])`
+   * Outputs: `OUT_<id>[["Output: <Item><br/><rate>/min"]]`
+3. For each active item, allocate producer flows proportionally across consumers (`recipe inputs + generator inputs + net outputs`) and emit:
+   * Edge objects: `{ from, to, item, rate }`
+   * Mermaid edges: `SRC -->|"100.0/m Iron Ingot"| DST`
+4. **Enhancement for Large Graphs:** If an item has $\ge 3$ active producers AND $\ge 3$ active consumers, optionally route it through a lightweight virtual pool node (`POOL_<item>`) to reduce visual edge crossings.
+
+---
+
+## 5. Phase 3 — Plumber API Contract (`api/plumber.R`)
+
+*The page does not call this API. It is for use on your own PC.*
+
+Load `GAME_DATA <- readRDS("data/game_data.rds")` once at startup. A `@filter cors` allows `GET, POST, OPTIONS` and the `Content-Type` header, for the GitHub Pages origin only (`CORS_ORIGIN` overrides it).
+
+The API has no login, so it treats every caller as a stranger: requests over 20 KB are refused, every field is checked (a bad one gets a 400 with a readable message), a solve stops after 5 seconds, and the docs page is off. If it is ever hosted it must also sit on `127.0.0.1` behind an HTTPS proxy with a per-visitor request limit, under its own user with no access to other data on the machine.
+
+### Endpoints
+
+#### `GET /health`
+Returns `{ "status": "ok", "recipes_loaded": 269 }`.
+
+#### `GET /metadata`
+Returns raw resource names and producible items with minimum unlock tier so the frontend dynamically filters dropdowns when the Tier changes:
+```json
+{
+  "raw_resources": ["Iron Ore", "Copper Ore", "..."],
+  "items": [{ "item": "Iron Ingot", "tier": 0 }, { "item": "Heavy Modular Frame", "tier": 5 }],
+  "recipe_count": 269,
+  "alt_count": 109
+}
+```
+
+#### `POST /solve`
+**Request Payload:**
+```json
+{
+  "tier": 6,
+  "resources": {
+    "Iron Ore": 1200,
+    "Copper Ore": 300,
+    "Limestone": 600,
+    "Coal": 600,
+    "Crude Oil": 300
+  },
+  "targets": {
+    "Heavy Modular Frame": 20
+  },
+  "minimize": "power",
+  "power_slack": 0.05,
+  "base_power": 0,
+  "allow_waste_storage": false,
+  "use_peak_power": false
+}
+```
+
+`targets` are amounts per minute. `minimize` is `"power"` or `"inputs"`. To make as much as possible, send `"maximize": { "Motor": 1 }` (item: weight) instead of `minimize`, alone or with `targets`; it needs `resources`. A target that does not fit returns `status: "infeasible"` with a `message` and `share_possible`.
+
+**Response Payload (`@serializer unboxedJSON`):**
+```json
+{
+  "status": "optimal",
+  "power": {
+    "consumed_mw": 412.5,
+    "slack_pct": 5,
+    "required_with_slack": 433.13,
+    "generated_mw": 433.13,
+    "base_power_mw": 0,
+    "headroom_mw": 20.63
+  },
+  "inputs": [{ "item": "Iron Ore", "rate_per_min": 1200 }],
+  "outputs": [{ "item": "Heavy Modular Frame", "rate_per_min": 14.25 }],
+  "machines": [
+    {
+      "recipe_id": "Recipe_Alternate_EncasedIndustrialPipe_C",
+      "name": "Encased Industrial Pipe (Alt)",
+      "building": "Assembler",
+      "is_alternate": true,
+      "machines": 7.12,
+      "mw_used": 106.88
+    }
+  ],
+  "generators": [
+    { "gen_id": "gen_fuel", "name": "Fuel Generator (Fuel)", "machines": 1.73, "mw_generated": 433.13 }
+  ],
+  "nodes": [],
+  "edges": [],
+  "mermaid": "flowchart LR\n  ..."
+}
+```
+
+---
+
+## 6. Phase 4 — Static Frontend (`docs/` on GitHub Pages)
+
+Build a clean, dependency-free single-page app (HTML + vanilla JS + Pico CSS/Tailwind CDN + Mermaid.js ESM CDN).
+
+### UI Sections & Controls
+1. **Status:** shows when the solver has loaded. Settings are kept in `localStorage`.
+2. **Tier & Solver Controls:**
+   * Tier selector dropdown (`Tier 0` through `Tier 9`). Changing Tier immediately filters the available target items and greys out/hides raw resources not yet unlocked.
+   * **Power Slack (%)** numeric input (default `5`).
+   * **Baseline Grid Power (MW)** numeric input (default `0`, for factories drawing from an existing global grid).
+   * Checkboxes: `Use Peak Variable Power` (default off), `Allow Radioactive Waste Storage` (default off).
+3. **Target Outputs Builder:**
+   * Dynamic list of rows: item, then "this many per minute" or "as many as possible", then the amount (or a weight when several items are maximized).
+   * When nothing is maximized: use the least electricity, or the least raw inputs.
+4. **Available Resources Panel:**
+   * A "limit what I can use" switch, then numeric inputs for the 12 capped raw resources (`rate/min`), plus quick-fill helper buttons (e.g., `Clear All`, `Starter T3`, `Midgame T6`, `Endgame T9`).
+5. **Results Dashboard:**
+   * **Power KPI Cards:** Consumed MW, Required MW (with slack), Generated MW (incl. base), Net Headroom MW.
+   * **Process Map Panel:** Renders `response.mermaid` using `mermaid.render()` inside a scrollable/zoomable SVG container, plus a `"Copy Mermaid"` button and `"Toggle Raw Text Flow"` view (plain-text edge list for fast reading).
+   * **Machines & Generators Tables:** Sortable tables showing recipe name (with an `ALT` badge for alternates), building type, exact machine count, rounded-up building count (`Math.ceil`), and MW draw.
+
+---
+
+## 7. Phase 5 — Verification & Deployment Checklist
+
+### Backend Smoke Tests
+1. Run `Rscript api/data/build_game_data.R` and verify 269 recipes (109 alternates) load cleanly into `api/data/game_data.rds`.
+2. Start `plumber.R` and verify:
+   * `GET /health` returns `status: "ok"`.
+   * `GET /metadata` returns 12 capped raw resources and tier-sorted items.
+   * **Test A (Tier 3 Cast Screw + Coal):** 120 Iron, 30 Coal -> maximizes Reinforced Iron Plates (15.78/min through `Stitched Iron Plate (Alt)`, better than 12.14/min through `Cast Screws (Alt)`), self-funds Coal Generators + Water Extractors with 5% headroom.
+   * **Test B (Tier 6 HMF + Oil):** Verifies multi-output Oil byproducts (`Heavy Oil Residue`, `Polymer Resin`) sink cleanly without infeasibility and fuel generators power the factory.
+   * **Test C (Tier 8 Nuclear Waste Guard):** With `allow_waste_storage: false`, confirms `Uranium Waste` net output equals `0`.
+   * Tests A–C and the goals run with `Rscript api/tests/smoke_tests.R`.
+
+### Deployment
+1. After a game update: copy in the new `en-US.json`, run `Rscript api/data/build_game_data.R`, then the two test scripts.
+2. Push to `main`. GitHub Pages serves `/docs` from it.
